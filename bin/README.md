@@ -110,8 +110,19 @@ Use the connection and login setup above; no fixed port is required.
 ```bash
 rscp '~/Downloads/file.pdf' .
 rscp -r '~/Downloads/my folder' ./
+rscp '/home/hslyu/Pictures/Screenshots/Screenshot From 2026-11-24 22-35-24.png' .
 ```
 
-Quote `~/` paths to prevent the server shell from expanding them. `-r` copies
+Single quotes, double quotes and escaped spaces all work with normal shell
+syntax. `rscp` quotes the source for the connected computer automatically;
+the extra quote layer used by older versions (such as `rscp "'~/my folder'" .`)
+is also accepted. One complete outer quote layer remaining in the argument is
+treated as shell quoting. Quotes inside filenames are preserved. Source paths
+are literal, so wildcard characters are not expanded. Transfers use SCP mode
+(`scp -O`) for consistent quoting across OpenSSH versions; newline characters
+in source paths are not supported.
+
+Quote `~/` paths to prevent the server shell from expanding them; the home
+directory is expanded on the connected computer instead. `-r` copies
 directories. `ROPEN_USER` and `ROPEN_CONTROL` select the local user and connection;
 `ROPEN_PORT` and optional `ROPEN_HOST` still support manually configured tunnels.

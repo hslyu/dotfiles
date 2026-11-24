@@ -2,10 +2,40 @@
 """Copy local files to this host using ropen's automatic reverse SSH tunnel."""
 import argparse
 from pathlib import Path
+import re
 import runpy
+import shlex
 import signal
 import subprocess
 import sys
+
+
+def quote_remote_path(path):
+    # Accept the extra shell-quoting layer previously needed for legacy scp.
+    # Leave quotes embedded in ordinary filenames untouched.
+    if len(path) >= 2 and path[0] in "\"'" and path[-1] == path[0]:
+        try:
+            words = shlex.split(path)
+        except ValueError:
+            words = []
+        if len(words) == 1:
+            path = words[0]
+    if not path:
+        raise RuntimeError('source path must not be empty')
+    if '\n' in path:
+        raise RuntimeError('SCP mode does not support newlines in source paths')
+    # Backslash escapes also satisfy scp's local filename-pattern validation;
+    # shell quote delimiters would be mistaken for part of the filename.
+    def escape(value):
+        return re.sub(r'([^A-Za-z0-9_./-])', r'\\\1', value)
+
+    # Expand only a leading home directory on the connected computer.
+    home = re.match(r'^(~[A-Za-z0-9_.-]*)(/|$)', path)
+    if home:
+        return home[0] + escape(path[home.end():])
+    if path.startswith('-'):
+        path = './' + path
+    return escape(path)
 
 
 def main():
@@ -18,6 +48,7 @@ def main():
     parser.add_argument('local_path')
     parser.add_argument('host_path')
     args = parser.parse_args()
+    source = quote_remote_path(args.local_path)
 
     def interrupted(signum, frame):
         raise SystemExit(128 + signum)
@@ -32,9 +63,11 @@ def main():
     with ropen['tunnel']() as (port, identity):
         command = ropen['transfer_command'](port, identity, program='scp')
         target = command.pop()
+        # Keep quoting consistent on both old and new OpenSSH releases.
+        command.append('-O')
         if args.r:
             command.append('-r')
-        command += ['--', target + ':' + args.local_path, destination]
+        command += ['--', target + ':' + source, destination]
         return subprocess.run(command).returncode
 
 
