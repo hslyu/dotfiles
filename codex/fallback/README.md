@@ -40,6 +40,9 @@ Catalog discovery runs on active Goal task starts (with a five-minute cache) and
 ## Launchers and controls
 
 Install from dotfiles with `bash ~/dotfiles/codex/install-fallback.sh`.
+For Codex updates including the local image/math patch, use `codex-update`
+(first install: `python3 ~/dotfiles/codex/update.py`). The updater preserves an
+existing router and account settings, and does not wrap npm.
 The normal dotfiles installation/update scripts also run this installer after
 installing the native Codex CLI. It copies the runtime into
 `~/.local/share/codex-fallback`, installs launchers into `~/.local/bin`, and

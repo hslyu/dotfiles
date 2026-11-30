@@ -12,6 +12,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { RoutingPolicy, routeParams, stageKey, sameStage, isCapacityError } from './routing.mjs';
 import { CapacityMonitor } from './monitor.mjs';
 import { resolveNativeCodex } from './native.mjs';
+import { prepareInline } from './inline.mjs';
 
 const RUNTIME_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const REAL_CODEX = resolveNativeCodex({ runtimeDirectory: RUNTIME_DIRECTORY, home: homedir() });
@@ -570,9 +571,9 @@ export async function startProxy(socketPath, { policy = persistentPolicy(), moni
   };
 }
 
-function run(args) {
+function run(args, launch = { executable: REAL_CODEX, env: process.env }) {
   return new Promise(done => {
-    const child = spawn(REAL_CODEX, args, { stdio: 'inherit' });
+    const child = spawn(launch.executable, args, { stdio: 'inherit', env: launch.env });
     const terminate = signal => child.kill(signal);
     const onInterrupt = () => terminate('SIGINT');
     const onTerminate = () => terminate('SIGTERM');
@@ -602,8 +603,10 @@ function restoreLauncher() {
 async function main() {
   const args = defaultModelArgs(reconnectArgs(process.argv.slice(2)));
   restoreLauncher();
+  const launch = shouldWrap(args, {}) ? prepareInline(REAL_CODEX)
+    : { executable: REAL_CODEX, env: process.env };
   if (existsSync(DISABLED_FILE) || !shouldWrap(args)) {
-    try { process.exitCode = await run(args); } finally { restoreLauncher(); }
+    try { process.exitCode = await run(args, launch); } finally { restoreLauncher(); }
     return;
   }
   const positiveInteger = (value, fallback) => Number.isSafeInteger(Number(value)) && Number(value) >= 5000 ? Number(value) : fallback;
@@ -619,10 +622,10 @@ async function main() {
     proxy = await startProxy(daemon.socketPath, { recheckMs, probeTimeoutMs });
   } catch (error) {
     console.error(`[codex-fallback] ${error.message}; 일반 Codex로 실행합니다.`);
-    process.exitCode = await run(args);
+    process.exitCode = await run(args, launch);
     return;
   }
-  try { process.exitCode = await run(['--remote', proxy.address, ...defaultDirectoryArgs(args)]); }
+  try { process.exitCode = await run(['--remote', proxy.address, ...defaultDirectoryArgs(args)], launch); }
   finally { await proxy.close(); }
 }
 

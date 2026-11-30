@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Patch existing Markdown and terminal render paths, without adding commands."""
+from pathlib import Path
+import re
+import sys
+
+APP_TEST_FILES=('app/sidebar_document_tests.rs','app/tests.rs',
+                'app/tests/key_chords.rs','app/tests/pagination_completion_tests.rs')
+
+def apply(root):
+    root=Path(root)/'codex-rs/tui/src'
+    edits={}
+    def change(name,old,new):
+        text=edits.get(name,(root/name).read_text())
+        if text.count(old)!=1: raise RuntimeError(f'Incompatible Codex source: {name}: {old[:70]!r}')
+        edits[name]=text.replace(old,new,1)
+    # dev-small keeps large async futures unoptimized; task attachment can
+    # exceed the release-sized main-thread stack before the first await.
+    if '.stack_size(if cfg!(debug_assertions)' not in (root/'../../arg0/src/lib.rs').read_text():
+        change('../../arg0/src/lib.rs', '        .name("codex-main".to_string())\n        .stack_size(THREAD_STACK_SIZE_BYTES)', '        .name("codex-main".to_string())\n        // Unoptimized async TUI futures need extra stack while attaching to a\n        // saved task. Keep the release budget and worker stacks unchanged.\n        .stack_size(if cfg!(debug_assertions) {\n            THREAD_STACK_SIZE_BYTES * 4\n        } else {\n            THREAD_STACK_SIZE_BYTES\n        })')
+    change('../../Cargo.toml','members = [','members = [\n    "inline-raster",')
+    change('../../Cargo.toml','[profile.dev-small]','[profile.dev-small.package.codex-inline-raster]\nopt-level = 3\n\n[profile.dev-small.package.image]\nopt-level = 3\n\n[profile.dev-small]')
+    change('../Cargo.toml','[dependencies]','[dependencies]\ncodex-inline-raster = { path = "../inline-raster" }')
+    change('lib.rs','mod custom_terminal;','mod inline_raster;\nmod inline_media;\nmod custom_terminal;')
+    change('lib.rs','mod custom_terminal;','mod frame_output;\nmod custom_terminal;')
+    change('tui.rs','pub type Terminal = CustomTerminal<CrosstermBackend<Stdout>>;',
+           'pub type Terminal = CustomTerminal<CrosstermBackend<crate::frame_output::FrameWriter<Stdout>>>;')
+    change('tui.rs','fn cursor_position_with_crossterm(backend: &mut CrosstermBackend<Stdout>) -> Position {',
+           'fn cursor_position_with_crossterm(backend: &mut CrosstermBackend<crate::frame_output::FrameWriter<Stdout>>) -> Position {')
+    # Both terminal constructors share the same stdout type. Outside a draw,
+    # queries and startup/exit operations retain their normal immediate flush.
+    text=edits.get('tui.rs',(root/'tui.rs').read_text())
+    expected='CrosstermBackend::new(stdout())'
+    if text.count(expected)!=2: raise RuntimeError('Incompatible terminal constructors')
+    edits['tui.rs']=text.replace(expected,'CrosstermBackend::new(crate::frame_output::FrameWriter::new(stdout()))')
+    change('tui/test_support.rs','CrosstermBackend::new(stdout())',
+           'CrosstermBackend::new(crate::frame_output::FrameWriter::new(stdout()))')
+    # Newer upstream app tests also construct the concrete TUI terminal.
+    for name in APP_TEST_FILES:
+        if (root/name).is_file():
+            original=(root/name).read_text()
+            constructor='CrosstermBackend::new(std::io::stdout())'
+            if constructor in original:
+                edits[name]=original.replace(constructor,
+                    'CrosstermBackend::new(crate::frame_output::FrameWriter::new(std::io::stdout()))')
+    for name in ('draw', 'draw_with_resize_reflow'):
+        text=edits['tui.rs']
+        # Visibility changed to pub(crate) for resize/reflow in Codex 0.172.
+        # Match the named method through its closing brace, independently of
+        # visibility and adjacent methods, while keeping body checks strict.
+        methods=list(re.finditer(r'^    pub(?:\(crate\))? fn '+name+r'\(\n.*?^    }\n',
+                                 text, re.MULTILINE | re.DOTALL))
+        if len(methods)!=1: raise RuntimeError(f'Incompatible TUI draw method: {name}')
+        method=methods[0]
+        section=method[0]
+        before='        stdout().sync_update(|_| {'
+        after='''        let mut frame_writer = self.terminal.backend().writer().clone();
+        let output_frame = frame_writer.begin_frame();
+        frame_writer.sync_update(|_| {'''
+        if section.count(before)!=1: raise RuntimeError('Incompatible TUI draw boundary')
+        ending='        })??;\n        Ok(())'
+        if section.count(ending)!=1: raise RuntimeError(f'Incompatible TUI draw completion: {name}')
+        section=section.replace(before,after).replace(ending,
+            '        })??;\n        output_frame.finish()?;\n        Ok(())')
+        edits['tui.rs']=text[:method.start()]+section+text[method.end():]
+    change('tui.rs', '        let frame_requester = FrameRequester::new(draw_tx.clone());', '''        let frame_requester = FrameRequester::new(draw_tx.clone());
+        let inline_requester = frame_requester.clone();
+        crate::inline_media::set_wake(move || inline_requester.schedule_frame());''')
+    change('tui/event_stream.rs', '                self.terminal_focused.store(true, Ordering::Relaxed);', '                self.terminal_focused.store(true, Ordering::Relaxed);\n                crate::inline_media::set_focused(true);')
+    change('tui/event_stream.rs', '                self.terminal_focused.store(false, Ordering::Relaxed);', '                self.terminal_focused.store(false, Ordering::Relaxed);\n                crate::inline_media::set_focused(false);')
+    change('terminal_probe.rs', '        tty.write_all(&query)?;', '''        let inline_query = crate::inline_media::probe_query();
+        let query_inline = !inline_query.is_empty();
+        query.extend_from_slice(&inline_query);
+        tty.write_all(&query)?;''')
+    # Keep upstream's additional startup probes (including 0.172's Herdr
+    # graphics detection) and replay parser; filter only our own replies.
+    change('terminal_probe.rs', '            query_identity,\n', '            query_inline,\n            query_identity,\n')
+    if 'parse_startup_input(&buffer, probe_herdr)' in edits['terminal_probe.rs']:
+        change('terminal_probe.rs', 'parse_startup_input(&buffer, probe_herdr)', 'parse_startup_input(&crate::inline_media::filter_probe(&buffer), probe_herdr)')
+    else:
+        change('terminal_probe.rs', '        crossterm::event::buffer_input(&startup_replay_input(&buffer))?;', '        crossterm::event::buffer_input(&startup_replay_input(&crate::inline_media::filter_probe(&buffer)))?;')
+    change('terminal_probe.rs', '        query_identity: bool,\n', '        query_inline: bool,\n        query_identity: bool,\n')
+    change('terminal_probe.rs', '            if startup_probe_complete(&probe, keyboard_probe)', '            let inline_complete = !query_inline || crate::inline_media::observe_probe(buffer);\n            if startup_probe_complete(&probe, keyboard_probe) && inline_complete')
+    change('terminal_probe.rs', '                /*query_identity*/ false,\n', '                /*query_inline*/ false,\n                /*query_identity*/ false,\n')
+    change('terminal_probe.rs', '                /*query_identity*/ true,\n', '                /*query_inline*/ false,\n                /*query_identity*/ true,\n')
+    change('markdown_render/math.rs','        let mut result = Self {',"        Self::new_with_cwd(input, options, width, None)\n    }\n\n    pub(super) fn new_with_cwd(input: &'a str, options: Options, width: Option<usize>, cwd: Option<&std::path::Path>) -> Self {\n        let mut result = Self {")
+    change('markdown_render/math.rs',r'''        if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") {''',r'''        if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") && !input.contains("![") {''')
+    if '                render::render(formula, display)' in edits['markdown_render/math.rs']:
+        change('markdown_render/math.rs','                render::render(formula, display)','                (if display { crate::inline_media::render("math", formula, width, cwd) } else { None })\n                    .or_else(|| render::render(formula, display))')
+    else:
+        # Codex 0.166 returns a layout with MathMode and required_width. Keep
+        # that fallback and its width checks; native media replaces only a
+        # standalone display, respecting the upstream math preference/budget.
+        change('markdown_render/math.rs',
+               '            let rendered = rendered\n                .map(|math| math.text)',
+               '''            let rendered = (if display
+                && super::preferences::current().math
+                && formula.len() < MAX_MATH_BYTES
+                && !containers.peek().is_some_and(|range| range.contains(&start))
+            {
+                crate::inline_media::render("math", formula, width, cwd)
+            } else {
+                None
+            })
+                .or_else(|| rendered.map(|math| math.text))''')
+    change('markdown_render/math.rs','        result\n    }\n\n    pub(super) fn events','''        for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
+            if let Event::Start(Tag::Image {dest_url, ..})=event
+                && input[..range.start].rsplit('\\n').next().unwrap_or("").trim().is_empty()
+                && input[range.end..].split('\\n').next().unwrap_or("").trim().is_empty()
+                && let Some(rendered)=crate::inline_media::render("image", &dest_url, width, cwd) {
+                result.markdown.to_mut().replace_range(range.clone(), &"$".repeat(range.len()));
+                result.replacements.push((range,rendered));
+            }
+        }
+        result.replacements.sort_by_key(|(range,_)|range.start);
+        result
+    }
+
+    pub(super) fn events''')
+    change('lib.rs','    let local_settings = crate::local_settings::LocalSettings::for_tui(&config, &tui);','    crate::inline_media::set_active(mode.is_owned());\n    let local_settings = crate::local_settings::LocalSettings::for_tui(&config, &tui);')
+    change('markdown_render.rs','let math = math::MathMarkdown::new(input, options, width);','let math = math::MathMarkdown::new_with_cwd(input, options, width, cwd);')
+    if 'if let ([line], Some(link))' in (root/'history_cell/patches.rs').read_text():
+        change('history_cell/patches.rs', '''        vec![truncate_line_with_ellipsis_if_overflow(
+            line,
+            width as usize,
+        )]''', '''        let mut lines = vec![truncate_line_with_ellipsis_if_overflow(line, width as usize)];
+        crate::inline_media::append_image_lines(&mut lines, &self.path_label, width);
+        lines''')
+        change('history_cell/patches.rs', 'if let ([line], Some(link)) = (lines.as_mut_slice(), &self.link)',
+               'if let (Some(line), Some(link)) = (lines.first_mut(), &self.link)')
+        change('history_cell/patches.rs', '''        adaptive_wrap_hyperlink_lines(
+            &[line],''', '''        let mut lines = adaptive_wrap_hyperlink_lines(
+            &[line],''')
+        change('history_cell/patches.rs', '''                .subsequent_indent("  ".into()),
+        )
+    }
+
+    fn raw_lines(&self)''', '''                .subsequent_indent("  ".into()),
+        );
+        let mut media = Vec::new();
+        crate::inline_media::append_image_lines(&mut media, &self.path_label, width);
+        lines.extend(plain_hyperlink_lines(media));
+        lines
+    }
+
+    fn raw_lines(&self)''')
+    else:
+        patch_legacy_view_image(change)
+    patch_terminal(root, change)
+    for name,text in edits.items(): (root/name).write_text(text)
+    (root/'frame_output.rs').write_text((Path(__file__).parent/'frame_output.rs').read_text())
+    (root/'inline_media.rs').write_text((Path(__file__).parent/'inline_media.rs').read_text())
+    (root/'inline_kitty.rs').write_text((Path(__file__).parent/'inline_kitty.rs').read_text())
+    (root/'inline_raster.rs').write_text('pub(crate) use codex_inline_raster::*;\n')
+    (root/'custom_terminal/tests').mkdir(parents=True,exist_ok=True)
+    (root/'custom_terminal/tests/inline_media_tests.rs').write_text((Path(__file__).parent/'inline_terminal_tests.rs').read_text())
+    raster=root/'../../inline-raster'
+    (raster/'src').mkdir(parents=True,exist_ok=True)
+    (raster/'Cargo.toml').write_text((Path(__file__).parent/'raster.Cargo.toml').read_text())
+    (raster/'src/lib.rs').write_text((Path(__file__).parent/'inline_raster.rs').read_text())
+
+
+def patch_legacy_view_image(change):
+    change('history_cell/patches.rs', '''        vec![truncate_line_with_ellipsis_if_overflow(
+            line,
+            width as usize,
+        )]
+    }
+
+    fn transcript_lines(&self, width: u16) -> Vec<Line<'static>> {
+        PrefixedWrappedHistoryCell::new(
+            Line::from(vec!["Viewed image ".bold(), self.path_label.clone().dim()]),''', '''        let mut lines = vec![truncate_line_with_ellipsis_if_overflow(line, width as usize)];
+        crate::inline_media::append_image_lines(&mut lines, &self.path_label, width);
+        lines
+    }
+
+    fn transcript_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let mut lines = PrefixedWrappedHistoryCell::new(
+            Line::from(vec!["Viewed image ".bold(), self.path_label.clone().dim()]),''')
+    change('history_cell/patches.rs', '''            Line::from(vec!["Viewed image ".bold(), self.path_label.clone().dim()]),
+            vec!["• ".dim()],
+            "  ",
+        )
+        .display_lines(width)
+    }''', '''            Line::from(vec!["Viewed image ".bold(), self.path_label.clone().dim()]),
+            vec!["• ".dim()],
+            "  ",
+        )
+        .display_lines(width);
+        crate::inline_media::append_image_lines(&mut lines, &self.path_label, width);
+        lines
+    }''')
+
+
+def patch_terminal(root, change):
+    modern='let mut images = std::mem::take(&mut frame.image_placements);' in (root/'custom_terminal.rs').read_text()
+    change('custom_terminal.rs','    current: usize,','    current: usize,\n    inline_media: Vec<crate::inline_media::Placement>,\n    inline_geometry: Option<crate::inline_media::Geometry>,')
+    change('custom_terminal.rs','            current: 0,','            current: 0,\n            inline_media: Vec::new(),\n            inline_geometry: None,')
+    change('custom_terminal.rs', '        // Attempt to restore the cursor state', '        crate::inline_media::cleanup(&mut self.backend);\n        // Attempt to restore the cursor state')
+    focus_anchor=('        let first_id = if let Some(base) = self.tmux_kitty_image_base {' if modern
+                  else '        let changed = *retained_images != images;')
+    change('custom_terminal.rs', focus_anchor, '''        // Commit focus restoration only after the observer has fresh coordinates.
+        if crate::inline_media::defer_focus_frame() {
+            self.current_buffer_mut().reset();
+            return Ok(());
+        }
+''' + focus_anchor)
+    prepare_anchor=('        // A text clear, focus highlight, or full repaint can erase an otherwise stable image.' if modern
+                    else '        // Not every terminal or multiplexer hides intermediate cursor moves')
+    change('custom_terminal.rs',prepare_anchor,'''        let media = crate::inline_media::prepare(self.current_buffer_mut());
+        let geometry = (!media.is_empty() || !self.inline_media.is_empty()).then(crate::inline_media::geometry);
+        let cached_media = geometry.is_some_and(|g| g.cached());
+        let repaint_media = geometry != self.inline_geometry || media != self.inline_media || crate::inline_media::rows_changed(self.previous_buffer(), self.current_buffer(), &media);
+        // Decode/resize/encode before clearing any previously visible pixels.
+        let prepared_media = crate::inline_media::prepare_paint(if repaint_media || cached_media { &media } else { &[] }, geometry, repaint_media);
+        let painted_media = if repaint_media { prepared_media.placements() } else { media.clone() };
+        if repaint_media {
+            let previous = self.inline_media.clone();
+            crate::inline_media::dirty_exposed(self.previous_buffer_mut(), &previous, &painted_media);
+        }
+
+''' + prepare_anchor)
+    change('custom_terminal.rs','        self.swap_buffers();\n\n        Backend::flush(&mut self.backend)?;','        self.inline_geometry=geometry;\n        self.inline_media=painted_media;\n        self.swap_buffers();\n\n        Backend::flush(&mut self.backend)?;')
+    diff_anchor=('        let updates = diff_buffers(self.previous_buffer(), self.current_buffer());\n        let mut redraw = Vec::new();' if modern
+                 else '        let updates = diff_buffers(self.previous_buffer(), self.current_buffer());\n        // A text clear, focus highlight, or full repaint may erase an otherwise stable image.')
+    change('custom_terminal.rs',diff_anchor,diff_anchor.replace(
+        '        let updates = diff_buffers(self.previous_buffer(), self.current_buffer());',
+        '        let updates = diff_buffers(self.previous_buffer(), self.current_buffer());\n        let updates = protect_inline_media(updates, &painted_media, self.current_buffer());'))
+    paint_anchor=('        self.flush_updates(updates)?;\n        *retained_images = images;' if modern
+                  else '        self.flush_updates(updates)?;\n        if repaint_images {')
+    change('custom_terminal.rs',paint_anchor,'''        if repaint_media || cached_media {
+            // Send replacements before any clear can make tmux discard old
+            // graphics. One staged write keeps text and SIXEL in stream order.
+            if let Some(DrawCommand::Put { x, y, .. }) = updates.iter().rfind(|u| u.is_put()) {
+                self.last_known_cursor_pos = Position { x: *x, y: *y };
+            }
+            let mut output = Vec::new();
+            if cached_media { crate::inline_media::paint_before(&mut output, &prepared_media)?; }
+            if !cached_media { crate::inline_media::paint_prepared(&mut output, &prepared_media)?; }
+            draw(&mut output, updates.into_iter())?;
+            // Client placements follow text because tmux knows only about its
+            // text cells. Cached image bytes are uploaded just once.
+            if cached_media { crate::inline_media::paint_prepared(&mut output, &prepared_media)?; }
+            self.backend.write_all(&output)?;
+        } else {
+            self.flush_updates(updates)?;
+        }
+''' + paint_anchor.split('\n',1)[1])
+    change('custom_terminal.rs','fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {','''// A trailing-row clear for selection outside an unchanged picture must not
+// erase that picture. Split only those clears; ordinary frames keep the fast diff.
+fn protect_inline_media(updates: Vec<DrawCommand>, media: &[crate::inline_media::Placement], buffer: &Buffer) -> Vec<DrawCommand> {
+    if media.is_empty() { return updates; }
+    let covered = |x, y| media.iter().any(|p| p.area().contains((x, y).into()));
+    let mut protected = Vec::with_capacity(updates.len());
+    for update in updates {
+        match update {
+            DrawCommand::Put { x, y, .. } if covered(x, y) => {},
+            DrawCommand::ClearToEnd { x, y, bg } => {
+                // tmux 3.6a invalidates every image on an EL row, even
+                // when EL starts to the right of its rectangle. Use ordinary
+                // cells across the entire tail of every image-bearing row.
+                let image_row = media.iter().any(|p| y >= p.area().top() && y < p.area().bottom());
+                if image_row {
+                    for col in x..buffer.area.right() {
+                        if !covered(col, y) {
+                            protected.push(DrawCommand::Put { x: col, y, cell: buffer[(col, y)].clone() });
+                        }
+                    }
+                } else {
+                    protected.push(DrawCommand::ClearToEnd { x, y, bg });
+                }
+            },
+            other => protected.push(other),
+        }
+    }
+    protected
+}
+
+#[cfg(test)]
+pub(crate) fn inline_media_updates_touch(updates_before: &Buffer, updates_after: &Buffer, media: &[crate::inline_media::Placement]) -> bool {
+    protect_inline_media(diff_buffers(updates_before, updates_after), media, updates_after).iter().any(|update| {
+        media.iter().any(|p| match update {
+            DrawCommand::Put { x, y, .. } => p.area().contains((*x, *y).into()),
+            DrawCommand::ClearToEnd { y, .. } => *y >= p.area().top() && *y < p.area().bottom(),
+        })
+    })
+}
+
+fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {''')
+    change('custom_terminal.rs','    #[path = "cursor_tests.rs"]\n    mod cursor;',
+        '    #[path = "cursor_tests.rs"]\n    mod cursor;\n    #[path = "inline_media_tests.rs"]\n    mod inline_media;')
+
+if __name__=='__main__': apply(sys.argv[1])

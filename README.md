@@ -97,7 +97,21 @@ See [oh-my-zsh/README.md](oh-my-zsh/README.md) for details.
 
 3. Install Codex
 
-`oh-my-zsh/apps-local-install.sh` installs/updates the OpenAI Codex CLI with `npm install -g @openai/codex`.
+Install/update Codex and its local image/math patch with one command:
+
+```bash
+python3 ~/dotfiles/codex/update.py
+# After the first install:
+codex-update
+```
+
+Use `codex-update --no-upgrade` to apply dotfiles changes to the installed
+Codex version. The updater installs the npm release, builds/reuses the matching
+patched executable, and restores the Codex launcher. npm itself stays unwrapped.
+`oh-my-zsh/apps-local-install.sh`, the Ubuntu installer, and `dotupdate` use
+this same updater. Building requires Python 3, Git, Rust/Cargo (`rustup`),
+Node.js 20+, npm, and native build tools. Display math additionally uses Pillow,
+`pdflatex` (with `IEEEtran`, `amsmath`, `amssymb`, and `preview`), and `pdftoppm`.
 
 It also installs capacity routing for active Goals in `codex` and `codex-personal`.
 Ordinary conversations preserve their selected model and effort. For active Goals,
@@ -106,9 +120,9 @@ New Codex recommendations replace the primary model while retaining the previous
 primary, and earlier stages are checked for recovery automatically. See
 [routing rules and controls](codex/fallback/README.md).
 
-`symlink.sh`, the Ubuntu Node/Codex installer, and `dotupdate` apply the router
-automatically when Codex is installed. To install only the router, or deploy a
-commit already pushed to `origin/main` to multiple SSH hosts:
+`symlink.sh` installs the router when Codex is available; the app installers
+and `dotupdate` also build the image/math patch. To install only the router,
+or deploy the router and patch from a commit pushed to `origin/main`:
 
 ```bash
 bash ~/dotfiles/codex/install-fallback.sh
@@ -117,7 +131,10 @@ bash ~/dotfiles/codex/deploy-fallback.sh snu9 another-host
 
 Deployment fetches the remote repository and installs from a separate checkout,
 preserving existing dotfiles edits and each server's Codex login/configuration.
-New servers require Node.js 20+, npm, an installed Codex CLI, and their own login.
+It builds the patch for the target's installed Codex version without upgrading
+npm packages. Keep the release checkout for subsequent `codex-update` runs.
+Each target needs the build tools above, an installed Codex CLI, and its own login.
+See [image/math setup](codex/inline/README.md) for optional rendering dependencies.
 
 For a single account, authenticate on a new machine with:
 

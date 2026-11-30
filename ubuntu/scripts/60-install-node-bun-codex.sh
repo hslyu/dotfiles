@@ -42,9 +42,7 @@ ensure_codex() {
 	fi
 
 	log "Installing/updating Codex CLI..."
-	npm config set prefix "$install_dir"
-	npm install -g @openai/codex
-	bash "${repo_dir}/../codex/install-fallback.sh"
+	python3 "${repo_dir}/../codex/update.py" --prefix "$install_dir"
 
 }
 
