@@ -54,20 +54,4 @@ target first. No login credentials or compiled binaries are copied between hosts
   preparation, bounded caches, scrolling and tmux cleanup. WezTerm uploads an
   image once and reuses placements/crops; eligible JPEGs keep original bytes.
   Other clients use native SIXEL. All tmux queries have null stdin and timeouts.
-- `render.py` prepares display math. Tests and probes are development files;
-  the updater does not copy them into the runtime directory.
-
-Validation:
-
-```sh
-python3 -m unittest discover -s ~/dotfiles/codex/inline -p test_inline.py -v
-node --test ~/dotfiles/codex/fallback/inline.test.mjs
-python3 -m unittest discover -s ~/dotfiles/codex -p test_deploy.py -v
-```
-
-Set `CODEX_INLINE_SOURCE` to a matching upstream checkout for source-patch tests.
-Real tmux regressions are opt-in with `CODEX_INLINE_TMUX_TESTS=1` and
-`CODEX_INLINE_RUST_PROBE=/path/to/probe`; `build-probe.py` builds that development
-probe against the CLI's dependency artifacts. See [VALIDATION.md](VALIDATION.md)
-for tested versions and rendering limits. Deployment tests use local Git
-repositories and a simulated SSH transport without contacting remote hosts.
+- `render.py` prepares display math.

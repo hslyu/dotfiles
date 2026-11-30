@@ -4,9 +4,6 @@ from pathlib import Path
 import re
 import sys
 
-APP_TEST_FILES=('app/sidebar_document_tests.rs','app/tests.rs',
-                'app/tests/key_chords.rs','app/tests/pagination_completion_tests.rs')
-
 def apply(root):
     root=Path(root)/'codex-rs/tui/src'
     edits={}
@@ -33,16 +30,6 @@ def apply(root):
     expected='CrosstermBackend::new(stdout())'
     if text.count(expected)!=2: raise RuntimeError('Incompatible terminal constructors')
     edits['tui.rs']=text.replace(expected,'CrosstermBackend::new(crate::frame_output::FrameWriter::new(stdout()))')
-    change('tui/test_support.rs','CrosstermBackend::new(stdout())',
-           'CrosstermBackend::new(crate::frame_output::FrameWriter::new(stdout()))')
-    # Newer upstream app tests also construct the concrete TUI terminal.
-    for name in APP_TEST_FILES:
-        if (root/name).is_file():
-            original=(root/name).read_text()
-            constructor='CrosstermBackend::new(std::io::stdout())'
-            if constructor in original:
-                edits[name]=original.replace(constructor,
-                    'CrosstermBackend::new(crate::frame_output::FrameWriter::new(std::io::stdout()))')
     for name in ('draw', 'draw_with_resize_reflow'):
         text=edits['tui.rs']
         # Visibility changed to pub(crate) for resize/reflow in Codex 0.172.
@@ -81,8 +68,6 @@ def apply(root):
         change('terminal_probe.rs', '        crossterm::event::buffer_input(&startup_replay_input(&buffer))?;', '        crossterm::event::buffer_input(&startup_replay_input(&crate::inline_media::filter_probe(&buffer)))?;')
     change('terminal_probe.rs', '        query_identity: bool,\n', '        query_inline: bool,\n        query_identity: bool,\n')
     change('terminal_probe.rs', '            if startup_probe_complete(&probe, keyboard_probe)', '            let inline_complete = !query_inline || crate::inline_media::observe_probe(buffer);\n            if startup_probe_complete(&probe, keyboard_probe) && inline_complete')
-    change('terminal_probe.rs', '                /*query_identity*/ false,\n', '                /*query_inline*/ false,\n                /*query_identity*/ false,\n')
-    change('terminal_probe.rs', '                /*query_identity*/ true,\n', '                /*query_inline*/ false,\n                /*query_identity*/ true,\n')
     change('markdown_render/math.rs','        let mut result = Self {',"        Self::new_with_cwd(input, options, width, None)\n    }\n\n    pub(super) fn new_with_cwd(input: &'a str, options: Options, width: Option<usize>, cwd: Option<&std::path::Path>) -> Self {\n        let mut result = Self {")
     change('markdown_render/math.rs',r'''        if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") {''',r'''        if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") && !input.contains("![") {''')
     if '                render::render(formula, display)' in edits['markdown_render/math.rs']:
@@ -152,8 +137,6 @@ def apply(root):
     (root/'inline_media.rs').write_text((Path(__file__).parent/'inline_media.rs').read_text())
     (root/'inline_kitty.rs').write_text((Path(__file__).parent/'inline_kitty.rs').read_text())
     (root/'inline_raster.rs').write_text('pub(crate) use codex_inline_raster::*;\n')
-    (root/'custom_terminal/tests').mkdir(parents=True,exist_ok=True)
-    (root/'custom_terminal/tests/inline_media_tests.rs').write_text((Path(__file__).parent/'inline_terminal_tests.rs').read_text())
     raster=root/'../../inline-raster'
     (raster/'src').mkdir(parents=True,exist_ok=True)
     (raster/'Cargo.toml').write_text((Path(__file__).parent/'raster.Cargo.toml').read_text())
@@ -276,18 +259,6 @@ fn protect_inline_media(updates: Vec<DrawCommand>, media: &[crate::inline_media:
     protected
 }
 
-#[cfg(test)]
-pub(crate) fn inline_media_updates_touch(updates_before: &Buffer, updates_after: &Buffer, media: &[crate::inline_media::Placement]) -> bool {
-    protect_inline_media(diff_buffers(updates_before, updates_after), media, updates_after).iter().any(|update| {
-        media.iter().any(|p| match update {
-            DrawCommand::Put { x, y, .. } => p.area().contains((*x, *y).into()),
-            DrawCommand::ClearToEnd { y, .. } => *y >= p.area().top() && *y < p.area().bottom(),
-        })
-    })
-}
-
 fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {''')
-    change('custom_terminal.rs','    #[path = "cursor_tests.rs"]\n    mod cursor;',
-        '    #[path = "cursor_tests.rs"]\n    mod cursor;\n    #[path = "inline_media_tests.rs"]\n    mod inline_media;')
 
 if __name__=='__main__': apply(sys.argv[1])

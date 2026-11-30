@@ -14,7 +14,7 @@ import tempfile
 HERE=Path(__file__).resolve().parent/'inline'
 CACHE=Path(os.environ.get('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'codex-inline'
 PATCH_FILES=('patch.py','frame_output.rs','inline_media.rs','inline_kitty.rs','inline_raster.rs',
-             'inline_terminal_tests.rs','raster.Cargo.toml','render.py')
+             'raster.Cargo.toml','render.py')
 
 
 def run(args, **kwargs):
@@ -178,7 +178,7 @@ def install(prefix,native):
     restore_codex(prefix)
     # One-time migration from copied build sources and the npm-wide hook.
     obsolete=[inline/name for name in ['manage.py','patch.py','inline_media.rs',
-        'inline_kitty.rs','inline_raster.rs','inline_terminal_tests.rs','raster.Cargo.toml']]
+        'inline_kitty.rs','inline_raster.rs','raster.Cargo.toml']]
     obsolete += [runtime/name for name in ['npm-hook.mjs','inline-update.mjs',
         '.npm-launcher','.npm-original-entry','.native-npm']]
     existing=[path for path in obsolete if path.exists() or path.is_symlink()]

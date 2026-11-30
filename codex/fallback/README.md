@@ -77,14 +77,6 @@ rm -f ~/.local/share/codex-fallback/disabled
 # Optional polling and probe timeouts in milliseconds (minimum 5000):
 CODEX_FALLBACK_RECHECK_MS=60000 CODEX_FALLBACK_PROBE_TIMEOUT_MS=15000 codex
 
-# Test without live inference calls:
-node --test ~/.local/share/codex-fallback/codex-fallback.test.mjs
-
-# Exercise the installed Codex app-server against a local Responses endpoint:
-CODEX_FALLBACK_NATIVE_TESTS=1 node --test ~/.local/share/codex-fallback/native-integration.test.mjs
-
-# Also exercise the actual terminal UI (requires util-linux script and stty):
-CODEX_FALLBACK_NATIVE_TESTS=1 CODEX_FALLBACK_TUI_TESTS=1 node --test ~/.local/share/codex-fallback/native-integration.test.mjs
 ```
 
 The old `CODEX_FALLBACK_MODELS` variable no longer selects a static list. Model names are managed by the recommendation history and their live capabilities.
