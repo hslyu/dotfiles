@@ -20,7 +20,7 @@ function M:entry(job)
 		return ya.emit("plugin", { "zoom", tostring(step) })
 	end
 
-	if ya.pdf_zoom then
+	if ya.pdf_preview then
 		if ya.pdf_zoom(Url(file.url), step) then
 			ya.emit("peek", { force = true, only_if = file.url })
 		end
@@ -39,10 +39,6 @@ local function preview_cache(job)
 	local cache = ya.file_cache(job)
 	if not cache then
 		return
-	end
-	if ya.pdf_show then
-		local scale = math.min(1840, math.max(rt.preview.max_width, rt.preview.max_height))
-		return Url(cache .. string.format(".pdf-lite-%d-q90-p.jpg", scale)), scale, "quality=90,optimize=y,progressive=y"
 	end
 	local scale = math.min(1440, math.max(rt.preview.max_width, rt.preview.max_height))
 	local quality = rt.preview.image_quality
@@ -158,6 +154,18 @@ local function zoom_view(job, cache, zoom)
 end
 
 function M:peek(job)
+	if ya.pdf_preview then
+		local key = ya.file_cache(job)
+		if not key then
+			return
+		end
+		local bound, err = ya.pdf_preview(job.file.url, key, job.skip, job.area)
+		if bound then
+			return ya.emit("peek", { bound - 1, only_if = job.file.url, upper_bound = true })
+		end
+		return ya.preview_widget(job, err)
+	end
+
 	local cache, scale, jpegopt = preview_cache(job)
 	if not cache then
 		return
@@ -167,11 +175,6 @@ function M:peek(job)
 	if bound and bound > 0 then
 		return ya.emit("peek", { bound - 1, only_if = job.file.url, upper_bound = true })
 	elseif not ok or err then
-		return ya.preview_widget(job, err)
-	end
-
-	if ya.pdf_show then
-		local _, err = ya.pdf_show(job.file.url, cache, job.skip, job.area)
 		return ya.preview_widget(job, err)
 	end
 
@@ -196,6 +199,9 @@ function M:seek(job)
 end
 
 function M:preload(job)
+	if ya.pdf_preview then
+		return true
+	end
 	local cache, scale, jpegopt = preview_cache(job)
 	if not cache then
 		return true

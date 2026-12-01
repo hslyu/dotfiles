@@ -261,10 +261,10 @@ index 0108081..6f3c352 100644
  
 diff --git a/yazi-adapter/src/pdf.rs b/yazi-adapter/src/pdf.rs
 new file mode 100644
-index 0000000..41cc3ea
+index 0000000..8f4e30f
 --- /dev/null
 +++ b/yazi-adapter/src/pdf.rs
-@@ -0,0 +1,1041 @@
+@@ -0,0 +1,1060 @@
 +mod detail;
 +mod kitty;
 +mod selection;
@@ -272,8 +272,8 @@ index 0000000..41cc3ea
 +
 +use std::{
 +	collections::VecDeque,
-+	io::Cursor,
 +	path::{Path, PathBuf},
++	process::Stdio,
 +	sync::{
 +		Arc, LazyLock, Mutex,
 +		atomic::{AtomicBool, Ordering},
@@ -281,19 +281,19 @@ index 0000000..41cc3ea
 +	time::{Duration, Instant},
 +};
 +
-+use anyhow::{Result, ensure};
++use anyhow::{Context as _, Result};
 +use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-+use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
 +use ratatui::layout::{Position, Rect};
 +use tokio::{
-+	io::AsyncReadExt,
++	process::Command,
 +	task::{Id, JoinHandle},
++	time::timeout,
 +};
 +use yazi_config::YAZI;
 +use yazi_emulator::Dimension;
 +
 +use self::{
-+	detail::{DETAIL_MAX_SIDE, Plan, RASTER_LIMIT, Rendered, Surface},
++	detail::{DETAIL_MAX_SIDE, Plan, Rendered, Surface},
 +	kitty::{Canvas, Context},
 +	selection::Highlight,
 +	text::{Bounds, Text},
@@ -307,6 +307,8 @@ index 0000000..41cc3ea
 +const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(90);
 +const WHEEL_REVERSAL_WINDOW: Duration = Duration::from_millis(120);
 +
++static FITTED_CACHE: tokio::sync::Mutex<VecDeque<Arc<Fitted>>> =
++	tokio::sync::Mutex::const_new(VecDeque::new());
 +static FOCUSED: AtomicBool = AtomicBool::new(true);
 +static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::new()));
 +static TEXT_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -316,57 +318,78 @@ index 0000000..41cc3ea
 +	pdf: PathBuf,
 +	index: usize,
 +	size: [u32; 2],
-+	jpeg: Arc<Vec<u8>>,
 +	text: Mutex<Option<Text>>,
-+	views: Mutex<VecDeque<Raster>>,
 +	details: Mutex<VecDeque<(Plan, Arc<Rendered>)>>,
-+	fitted: tokio::sync::Mutex<Option<([u32; 2], Arc<Fitted>)>>,
 +}
 +
 +struct Fitted {
++	key: PathBuf,
++	plan: Plan,
++	encoding: PreviewEncoding,
 +	size: [u32; 2],
-+	encoded: Arc<Vec<u8>>,
++	encoded: Vec<u8>,
 +}
 +
-+struct Raster {
-+	crop: [u32; 4],
-+	pixels: [u32; 2],
-+	jpeg: Arc<Vec<u8>>,
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum PreviewEncoding {
++	Kitty,
++	Inline,
++}
++
++enum PreviewPage {
++	Ready(Arc<Page>),
++	End(usize),
 +}
 +
 +impl Page {
-+	async fn load(key: PathBuf, pdf: PathBuf, index: usize, preview: u64) -> Result<Arc<Self>> {
-+		if let Some(p) = STATE.lock().unwrap().cached(&key) {
-+			return Ok(p);
++	async fn load(key: PathBuf, pdf: PathBuf, index: usize, preview: u64) -> Result<PreviewPage> {
++		if let Some(page) = STATE.lock().unwrap().cached(&key) {
++			return Ok(PreviewPage::Ready(page));
 +		}
 +
-+		let mut jpeg = Vec::new();
-+		tokio::fs::File::open(&key).await?.take(RASTER_LIMIT + 1).read_to_end(&mut jpeg).await?;
-+		ensure!(
-+			jpeg.len() as u64 <= RASTER_LIMIT && jpeg.ends_with(b"\xff\xd9"),
-+			"Invalid PDF preview JPEG"
-+		);
-+		let (w, h) =
-+			ImageReader::with_format(Cursor::new(&jpeg), ImageFormat::Jpeg).into_dimensions()?;
-+		ensure!(u64::from(w) * u64::from(h) <= 8 * 1024 * 1024, "PDF preview is too large");
++		let number = index.checked_add(1).context("Invalid PDF page number")?.to_string();
++		let output = timeout(
++			Duration::from_secs(3),
++			Command::new("pdfinfo")
++				.env("LC_ALL", "C")
++				.args(["-box", "-f", &number, "-l", &number])
++				.arg(&pdf)
++				.stdin(Stdio::null())
++				.kill_on_drop(true)
++				.output(),
++		)
++		.await?
++		.context("Could not start pdfinfo")?;
++		if !output.status.success() {
++			let error = String::from_utf8_lossy(&output.stderr);
++			if let Some(pages) = error
++				.split_once("the last page (")
++				.and_then(|(_, tail)| tail.split_once(')'))
++				.and_then(|(pages, _)| pages.parse::<usize>().ok())
++				.filter(|&pages| pages > 0 && index >= pages)
++			{
++				return Ok(PreviewPage::End(pages));
++			}
++			anyhow::bail!("Could not read PDF page: {}", error.trim());
++		}
++
++		let size =
++			page_size(&String::from_utf8_lossy(&output.stdout)).context("Invalid PDF page dimensions")?;
 +		let page = Arc::new(Self {
 +			key,
 +			pdf: pdf.clone(),
 +			index,
-+			size: [w, h],
-+			jpeg: Arc::new(jpeg),
++			size,
 +			text: Mutex::new(None),
-+			views: Mutex::new(VecDeque::new()),
 +			details: Mutex::new(VecDeque::new()),
-+			fitted: tokio::sync::Mutex::new(None),
 +		});
 +		{
 +			let mut state = STATE.lock().unwrap();
 +			if state.preview != preview {
-+				return Ok(page);
++				return Ok(PreviewPage::Ready(page));
 +			}
 +			if let Some(p) = state.cached(&page.key) {
-+				return Ok(p);
++				return Ok(PreviewPage::Ready(p));
 +			}
 +			state.cancel_render();
 +			state.page = Some(Arc::clone(&page));
@@ -382,27 +405,31 @@ index 0000000..41cc3ea
 +				*page.text.lock().unwrap() = Some(text);
 +			}
 +		});
-+		Ok(page)
++		Ok(PreviewPage::Ready(page))
 +	}
 +
-+	async fn fitted(&self, plan: Plan) -> Arc<Fitted> {
-+		let size = plan.size();
-+		let mut cached = self.fitted.lock().await;
-+		if let Some((requested, raster)) = &*cached
-+			&& *requested == size
-+		{
-+			return Arc::clone(raster);
++	async fn fitted(&self, plan: Plan, encoding: PreviewEncoding) -> Result<Arc<Fitted>> {
++		let mut cache = FITTED_CACHE.lock().await;
++		if let Some(index) = cache.iter().position(|fitted| {
++			fitted.key == self.key && fitted.plan == plan && fitted.encoding == encoding
++		}) {
++			let fitted = cache.remove(index).unwrap();
++			cache.push_front(Arc::clone(&fitted));
++			return Ok(fitted);
 +		}
 +
-+		let raster =
-+			if let Ok(Rendered { encoded, size, .. }) = plan.render(&self.pdf, self.index, false).await {
-+				Fitted { size, encoded: Arc::new(encoded) }
-+			} else {
-+				Fitted { size: self.size, encoded: Arc::clone(&self.jpeg) }
-+			};
-+		let raster = Arc::new(raster);
-+		*cached = Some((size, Arc::clone(&raster)));
-+		raster
++		let (encoded, size) = match encoding {
++			PreviewEncoding::Kitty => {
++				let Rendered { encoded, size, .. } = plan.render(&self.pdf, self.index, false).await?;
++				(encoded, size)
++			}
++			PreviewEncoding::Inline => plan.render_jpeg(&self.pdf, self.index).await?,
++		};
++		let fitted = Arc::new(Fitted { key: self.key.clone(), plan, encoding, size, encoded });
++		cache.truncate(1);
++		cache.retain(|previous| previous.encoded.len() <= 512 * 1024);
++		cache.push_front(Arc::clone(&fitted));
++		Ok(fitted)
 +	}
 +
 +	fn detail(&self, plan: Plan) -> Option<Arc<Rendered>> {
@@ -420,44 +447,37 @@ index 0000000..41cc3ea
 +		details.push_front((plan, raster));
 +		details.truncate(DETAIL_CACHE_SIZE);
 +	}
++}
 +
-+	async fn view_jpeg(&self, geo: Geometry) -> Result<Arc<Vec<u8>>> {
-+		let [x, y, w, h] = geo.crop;
-+		if [w, h] == self.size && geo.pixels[0] >= w && geo.pixels[1] >= h {
-+			return Ok(Arc::clone(&self.jpeg));
++fn page_size(info: &str) -> Option<[u32; 2]> {
++	let fields = info
++		.lines()
++		.filter(|line| line.starts_with("Page "))
++		.filter_map(|line| line.split_once(':'))
++		.filter_map(|(name, value)| Some((name.split_ascii_whitespace().last()?, value.trim())));
++	let mut size = None;
++	let mut rotated = false;
++	for (name, value) in fields {
++		match name {
++			"MediaBox" => {
++				let mut values = value.split_ascii_whitespace();
++				let mut next = || values.next()?.parse::<f64>().ok();
++				let (left, bottom, right, top) = (next()?, next()?, next()?, next()?);
++				size = Some([(right - left).abs(), (top - bottom).abs()]);
++			}
++			"rot" => rotated = value.parse::<i32>().ok()?.rem_euclid(180) == 90,
++			_ => {}
 +		}
-+		if let Some(raster) = self
-+			.views
-+			.lock()
-+			.unwrap()
-+			.iter()
-+			.find(|raster| raster.crop == geo.crop && raster.pixels == geo.pixels)
-+		{
-+			return Ok(Arc::clone(&raster.jpeg));
-+		}
-+
-+		let original = Arc::clone(&self.jpeg);
-+		let jpeg = tokio::task::spawn_blocking(move || -> Result<_> {
-+			let raster = image::load_from_memory_with_format(&original, image::ImageFormat::Jpeg)?;
-+			let cropped = raster.crop_imm(x, y, w, h);
-+			let bounded = if geo.pixels[0] < w || geo.pixels[1] < h {
-+				cropped.resize(geo.pixels[0], geo.pixels[1], FilterType::Triangle)
-+			} else {
-+				cropped
-+			};
-+			let mut bytes = Vec::new();
-+			JpegEncoder::new_with_quality(&mut bytes, YAZI.preview.image_quality)
-+				.encode_image(&bounded)?;
-+			Ok(Arc::new(bytes))
-+		})
-+		.await??;
-+		let mut views = self.views.lock().unwrap();
-+		views.push_back(Raster { crop: geo.crop, pixels: geo.pixels, jpeg: Arc::clone(&jpeg) });
-+		if views.len() > 3 {
-+			views.pop_front();
-+		}
-+		Ok(jpeg)
 +	}
++
++	// Match pdftoppm's default MediaBox and scale-to pixel rounding.
++	let [w, h] = size?;
++	if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
++		return None;
++	}
++	let side = f64::from(1840.min(YAZI.preview.max_width.max(YAZI.preview.max_height)));
++	let shrink = |length: f64| (length / w.max(h) * side).ceil().max(1.0) as u32;
++	Some(if rotated { [shrink(h), shrink(w)] } else { [shrink(w), shrink(h)] })
 +}
 +
 +#[derive(Clone, Copy)]
@@ -1119,23 +1139,22 @@ index 0000000..41cc3ea
 +	true
 +}
 +
-+pub async fn show(pdf: PathBuf, raster: PathBuf, index: usize, area: Rect) -> Result<bool> {
-+	if !ADAPTOR.get().uses_wezterm() {
-+		return Ok(false);
-+	}
-+
++pub async fn show(pdf: PathBuf, key: PathBuf, index: usize, area: Rect) -> Result<Option<usize>> {
 +	let preview = {
 +		let mut state = STATE.lock().unwrap();
 +		state.preview += 1;
 +		state.preview
 +	};
-+	let (page, ctx) = tokio::join!(Page::load(raster, pdf, index, preview), Context::get());
-+	let page = page?;
++	let (page, ctx) = tokio::join!(Page::load(key, pdf, index, preview), Context::get());
++	let page = match page? {
++		PreviewPage::Ready(page) => page,
++		PreviewPage::End(pages) => return Ok(Some(pages)),
++	};
 +	let viewport = Viewport::new(area, ctx);
 +
 +	if let Some(ctx) = ctx {
-+		let Some(fit) = Geometry::new(viewport, page.size, 100, 0.5) else { return Ok(true) };
-+		let fitted = page.fitted(Plan::screen(fit)).await;
++		let Some(fit) = Geometry::new(viewport, page.size, 100, 0.5) else { return Ok(None) };
++		let fitted = page.fitted(Plan::screen(fit), PreviewEncoding::Kitty).await?;
 +		let mut state = STATE.lock().unwrap();
 +		if state.preview == preview
 +			&& let Some((geo, position)) = state.visible_geometry(viewport, &page)
@@ -1143,13 +1162,13 @@ index 0000000..41cc3ea
 +			ADAPTOR.get().hide_raster()?;
 +			state.draw_kitty(KittyView { ctx, fitted }, page, geo, position)?;
 +		}
-+		return Ok(true);
++		return Ok(None);
 +	}
 +
 +	let Some((geo, _)) = STATE.lock().unwrap().visible_geometry(viewport, &page) else {
-+		return Ok(true);
++		return Ok(None);
 +	};
-+	let jpeg = page.view_jpeg(geo).await?;
++	let raster = page.fitted(Plan::screen(geo), PreviewEncoding::Inline).await?;
 +
 +	let mut state = STATE.lock().unwrap();
 +	if state.preview == preview
@@ -1157,10 +1176,10 @@ index 0000000..41cc3ea
 +		&& (current.zoom, current.crop, current.pixels) == (geo.zoom, geo.crop, geo.pixels)
 +	{
 +		state.hide_graphics(false)?;
-+		Iip::show_jpeg(&jpeg, area, geo.pixels[0], geo.pixels[1])?;
++		Iip::show_jpeg(&raster.encoded, area, geo.pixels[0], geo.pixels[1])?;
 +		state.set_view(page, geo, None);
 +	}
-+	Ok(true)
++	Ok(None)
 +}
 +
 +pub enum Scroll {
@@ -1308,7 +1327,7 @@ index 0000000..41cc3ea
 +}
 diff --git a/yazi-adapter/src/pdf/detail.rs b/yazi-adapter/src/pdf/detail.rs
 new file mode 100644
-index 0000000..9f0a1a2
+index 0000000..f2197eb
 --- /dev/null
 +++ b/yazi-adapter/src/pdf/detail.rs
 @@ -0,0 +1,385 @@
@@ -1332,7 +1351,7 @@ index 0000000..9f0a1a2
 +pub(super) const DETAIL_MAX_SIDE: u32 = 1980;
 +const SCROLL_MAX_HEIGHT: u32 = 5940;
 +const HIGH_MIN_GAIN: f64 = 1.12;
-+pub(super) const RASTER_LIMIT: u64 = 4_000_000;
++const RASTER_LIMIT: u64 = 4_000_000;
 +static SUPERSAMPLE_WORKER: Semaphore = Semaphore::const_new(1);
 +
 +#[derive(Clone, Copy, Eq, PartialEq)]
@@ -1373,7 +1392,7 @@ index 0000000..9f0a1a2
 +	fn rows(&self, plan: Plan, row: u32, rows: u32) -> Result<&[u8]> {
 +		ensure!(self.contains(plan) && row + rows <= plan.size()[1], "Invalid PDF strip");
 +		let stride = 3 * plan.size()[0] as usize;
-+		let top = (plan.slice[1] + row) as usize * stride;
++		let top = (plan.top() + row) as usize * stride;
 +		Ok(&self.pixels[top..top + rows as usize * stride])
 +	}
 +}
@@ -1655,7 +1674,7 @@ index 0000000..9f0a1a2
 +		Ok(
 +			Command::new("pdftoppm")
 +				.env("LC_ALL", "C")
-+				.args(["-f", &page, "-l", &page, "-singlefile"])
++				.args(["-f", &page, "-l", &page, "-singlefile", "-scale-dimension-before-rotation"])
 +				.args(scale)
 +				.args(["-x", &x, "-y", &y, "-W", &w, "-H", &h])
 +				.args(format)
@@ -1668,7 +1687,7 @@ index 0000000..9f0a1a2
 +		)
 +	}
 +
-+	async fn render_jpeg(self, file: &Path, index: usize) -> Result<(Vec<u8>, [u32; 2])> {
++	pub(super) async fn render_jpeg(self, file: &Path, index: usize) -> Result<(Vec<u8>, [u32; 2])> {
 +		let mut child = self.spawn_renderer(
 +			file,
 +			index,
@@ -2378,21 +2397,21 @@ index b01d1a7..d96a9e9 100644
  			_ => {}
  		}
 diff --git a/yazi-plugin/src/utils/image.rs b/yazi-plugin/src/utils/image.rs
-index b34f93f..8c7ef76 100644
+index b34f93f..eb6c53c 100644
 --- a/yazi-plugin/src/utils/image.rs
 +++ b/yazi-plugin/src/utils/image.rs
 @@ -7,6 +7,25 @@ use yazi_shared::url::{AsUrl, UrlLike};
  use super::Utils;
  
  impl Utils {
-+	pub(super) fn pdf_show(lua: &Lua) -> mlua::Result<Function> {
++	pub(super) fn pdf_preview(lua: &Lua) -> mlua::Result<Function> {
 +		lua.create_async_function(
-+			|lua, (pdf, raster, index, rect): (UrlRef, UrlRef, usize, Rect)| async move {
++			|lua, (pdf, key, index, rect): (UrlRef, UrlRef, usize, Rect)| async move {
 +				let pdf = pdf.as_url().unified_path().into_owned();
-+				let raster = raster.as_url().unified_path().into_owned();
-+				match yazi_adapter::pdf::show(pdf, raster, index, *rect).await {
-+					Ok(shown) => shown.into_lua_multi(&lua),
-+					Err(e) => (false, Error::custom(e.to_string())).into_lua_multi(&lua),
++				let key = key.as_url().unified_path().into_owned();
++				match yazi_adapter::pdf::show(pdf, key, index, *rect).await {
++					Ok(bound) => bound.into_lua_multi(&lua),
++					Err(e) => (Value::Nil, Error::custom(e.to_string())).into_lua_multi(&lua),
 +				}
 +			},
 +		)
@@ -2408,26 +2427,15 @@ index b34f93f..8c7ef76 100644
  		lua.create_async_function(|lua, url: UrlRef| async move {
  			let path = url.as_url().unified_path().into_owned();
 diff --git a/yazi-plugin/src/utils/utils.rs b/yazi-plugin/src/utils/utils.rs
-index 1024571..1562605 100644
+index 1024571..e78d424 100644
 --- a/yazi-plugin/src/utils/utils.rs
 +++ b/yazi-plugin/src/utils/utils.rs
 @@ -24,6 +24,8 @@ pub fn compose(
  			b"image_info" => Utils::image_info(lua)?,
  			b"image_show" => Utils::image_show(lua)?,
  			b"image_precache" => Utils::image_precache(lua)?,
-+			b"pdf_show" if yazi_adapter::ADAPTOR.get().uses_wezterm() => Utils::pdf_show(lua)?,
++			b"pdf_preview" if yazi_adapter::ADAPTOR.get().uses_wezterm() => Utils::pdf_preview(lua)?,
 +			b"pdf_zoom" if yazi_adapter::ADAPTOR.get().uses_wezterm() => Utils::pdf_zoom(lua)?,
  
  			// JSON
  			b"json_encode" => Utils::json_encode(lua)?,
-@@ -91,7 +93,9 @@ pub fn compose(
- 		.into_lua(lua)
- 	}
- 
--	fn set(_: &Lua, _: &[u8], value: Value) -> mlua::Result<Value> { Ok(value) }
-+	fn set(_: &Lua, _: &[u8], value: Value) -> mlua::Result<Value> {
-+		Ok(value)
-+	}
- 
- 	Composer::new(move |lua, key| get(lua, key, isolate), set)
- }
