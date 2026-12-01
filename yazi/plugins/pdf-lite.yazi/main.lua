@@ -199,6 +199,13 @@ function M:seek(job)
 end
 
 function M:preload(job)
+	if ya.pdf_preload then
+		local key = ya.file_cache(job)
+		if key then
+			return ya.pdf_preload(job.file.url, key)
+		end
+		return true
+	end
 	if ya.pdf_preview then
 		return true
 	end
