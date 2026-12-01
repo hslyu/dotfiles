@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1deed69..550836d 100644
+index 1deed69..464d4e8 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -5791,6 +5791,7 @@ dependencies = [
@@ -18,6 +18,14 @@ index 1deed69..550836d 100644
   "ratatui",
   "strum 0.28.0",
   "tokio",
+@@ -6417,6 +6419,7 @@ dependencies = [
+  "unicode-width",
+  "yazi-adapter",
+  "yazi-config",
++ "yazi-emulator",
+  "yazi-macro",
+  "yazi-shared",
+  "yazi-shim",
 diff --git a/yazi-actor/Cargo.toml b/yazi-actor/Cargo.toml
 index eb57b52..c66ffe1 100644
 --- a/yazi-actor/Cargo.toml
@@ -2391,7 +2399,7 @@ index cf04213..7ed9001 100644
  	}
  
 diff --git a/yazi-fm/src/dispatcher.rs b/yazi-fm/src/dispatcher.rs
-index eb46e2b..724b914 100644
+index eb46e2b..80e810d 100644
 --- a/yazi-fm/src/dispatcher.rs
 +++ b/yazi-fm/src/dispatcher.rs
 @@ -4,9 +4,13 @@ use anyhow::Result;
@@ -2435,7 +2443,7 @@ index eb46e2b..724b914 100644
 +			}
 +			if let Some(selection) = pdf::mouse(mouse) {
 +				if let Some(text) = selection {
-+					tokio::spawn(async move { yazi_widgets::CLIPBOARD.set(text).await });
++					tokio::spawn(async move { yazi_widgets::CLIPBOARD.set_pdf_selection(text).await });
 +				}
 +				return Ok(());
 +			}
@@ -2523,3 +2531,109 @@ index 1024571..f79bae4 100644
  
  			// JSON
  			b"json_encode" => Utils::json_encode(lua)?,
+diff --git a/yazi-widgets/Cargo.toml b/yazi-widgets/Cargo.toml
+index bcf1f35..6ea50c0 100644
+--- a/yazi-widgets/Cargo.toml
++++ b/yazi-widgets/Cargo.toml
+@@ -17,12 +17,13 @@ default      = [ "vendored-lua" ]
+ vendored-lua = [ "mlua/vendored" ]
+ 
+ [dependencies]
+-yazi-adapter = { path = "../yazi-adapter", version = "26.5.6" }
+-yazi-config  = { path = "../yazi-config", version = "26.5.6" }
+-yazi-macro   = { path = "../yazi-macro", version = "26.5.6" }
+-yazi-shared  = { path = "../yazi-shared", version = "26.5.6" }
+-yazi-shim    = { path = "../yazi-shim", version = "26.5.6" }
+-yazi-tty     = { path = "../yazi-tty", version = "26.5.6" }
++yazi-adapter  = { path = "../yazi-adapter", version = "26.5.6" }
++yazi-config   = { path = "../yazi-config", version = "26.5.6" }
++yazi-emulator = { path = "../yazi-emulator", version = "26.5.6" }
++yazi-macro    = { path = "../yazi-macro", version = "26.5.6" }
++yazi-shared   = { path = "../yazi-shared", version = "26.5.6" }
++yazi-shim     = { path = "../yazi-shim", version = "26.5.6" }
++yazi-tty      = { path = "../yazi-tty", version = "26.5.6" }
+ 
+ # External dependencies
+ anyhow        = { workspace = true }
+diff --git a/yazi-widgets/src/clipboard.rs b/yazi-widgets/src/clipboard.rs
+index f8f7e1b..7fd2ccd 100644
+--- a/yazi-widgets/src/clipboard.rs
++++ b/yazi-widgets/src/clipboard.rs
+@@ -49,16 +49,38 @@ impl Clipboard {
+ 		self.content.lock().clone()
+ 	}
+ 
++	pub async fn set_pdf_selection(&self, s: impl AsRef<[u8]>) {
++		#[cfg(unix)]
++		self.set_unix(s.as_ref(), true).await;
++		#[cfg(windows)]
++		self.set(s).await;
++	}
++
+ 	#[cfg(unix)]
+ 	pub async fn set(&self, s: impl AsRef<[u8]>) {
+-		use std::process::Stdio;
++		self.set_unix(s.as_ref(), false).await;
++	}
++
++	#[cfg(unix)]
++	async fn set_unix(&self, text: &[u8], pdf_selection: bool) {
++		use std::{io::Write as _, process::Stdio};
+ 
+-		use crossterm::execute;
++		use base64::{Engine, engine::general_purpose::STANDARD};
+ 		use tokio::{io::AsyncWriteExt, process::Command};
++		use yazi_emulator::{Mux, TMUX};
+ 		use yazi_tty::TTY;
+ 
+-		s.as_ref().clone_into(&mut self.content.lock());
+-		execute!(TTY.writer(), osc52::SetClipboard::new(s.as_ref())).ok();
++		text.clone_into(&mut self.content.lock());
++		let osc52 = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text));
++		{
++			let mut tty = TTY.lockout();
++			_ = tty.write_all(osc52.as_bytes());
++			if pdf_selection && TMUX.get() {
++				// Keep tmux's paste buffer and also reach the client when tmux filters OSC 52.
++				_ = tty.write_all(Mux::csi(&osc52).as_bytes());
++			}
++			_ = tty.flush();
++		}
+ 
+ 		let all = [
+ 			("pbcopy", &[][..]),
+@@ -80,7 +102,7 @@ impl Clipboard {
+ 			let Ok(mut child) = cmd else { continue };
+ 
+ 			let mut stdin = child.stdin.take().unwrap();
+-			if stdin.write_all(s.as_ref()).await.is_err() {
++			if stdin.write_all(text).await.is_err() {
+ 				continue;
+ 			}
+ 			drop(stdin);
+@@ -103,25 +125,3 @@ impl Clipboard {
+ 			.ok();
+ 	}
+ }
+-
+-#[cfg(unix)]
+-mod osc52 {
+-	use base64::{Engine, engine::general_purpose};
+-
+-	#[derive(Debug)]
+-	pub struct SetClipboard {
+-		content: String,
+-	}
+-
+-	impl SetClipboard {
+-		pub fn new(content: &[u8]) -> Self {
+-			Self { content: general_purpose::STANDARD.encode(content) }
+-		}
+-	}
+-
+-	impl crossterm::Command for SetClipboard {
+-		fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+-			write!(f, "\x1b]52;c;{}\x1b\\", self.content)
+-		}
+-	}
+-}

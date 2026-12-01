@@ -1,5 +1,30 @@
 --- @sync entry
 
+-- Image zoom adapted from yazi-rs/plugins at 4dc7f1b.
+--[[
+MIT License
+
+Copyright (c) 2023 yazi-rs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+]]
+
 local M = {}
 
 local zoom_levels = { 50, 67, 80, 100, 125, 150, 200, 250, 300 }
@@ -9,15 +34,96 @@ local get_zoom = ya.sync(function(state, url)
 	return zoom_levels[state.zoom_url == url and state.zoom_level or fit_level]
 end)
 
-function M:entry(job)
+local function preview_size(area)
+	local width, height = rt.preview.max_width, rt.preview.max_height
+	local cw, ch = rt.term.cell_size()
+	if cw and ch then
+		width = math.min(width, math.floor(area.w * cw))
+		height = math.min(height, math.floor(area.h * ch))
+	end
+	return width, height
+end
+
+local image_view = ya.sync(function(state)
 	local file = cx.active.current.hovered
-	local step = math.tointeger(job.args[1])
+	if not file then
+		return
+	end
+	if state.image_url ~= file.url then
+		state.image_url, state.image_level = Url(file.url), 0
+	end
+	return { url = file.url, level = state.image_level }
+end)
+
+local function zoom_error(err)
+	ya.notify { title = "Zoom", content = tostring(err), timeout = 5, level = "error" }
+end
+
+local save_image_level = ya.sync(function(state, url, old, new)
+	local file = cx.active.current.hovered
+	if file and file.url == url and state.image_url == url and state.image_level == old then
+		state.image_level = new
+		return true
+	end
+end)
+
+local function zoom_image(step)
+	local view = image_view()
+	if not view then
+		return
+	end
+	local level = ya.clamp(-10, view.level + step, 10)
+	if level == view.level then
+		return
+	end
+
+	local info, info_err = ya.image_info(view.url)
+	if not info then
+		return zoom_error(Err("Failed to get image info: %s", info_err))
+	end
+
+	local area = ui.area("preview")
+	local max_w, max_h = preview_size(area)
+	local min_w, min_h = math.min(max_w, info.w), math.min(max_h, info.h)
+	local w = min_w + math.floor(min_w * level * 0.1)
+	local h = min_h + math.floor(min_h * level * 0.1)
+	if w > max_w or h > max_h then
+		return save_image_level(view.url, view.level, level)
+	end
+
+	local tmp = os.tmpname()
+	-- stylua: ignore
+	local output, err = Command("magick"):arg({
+		tostring(view.url.path), "-auto-orient", "-strip",
+		"-sample", string.format("%dx%d", w, h),
+		"-quality", rt.preview.image_quality, "WEBP:" .. tmp,
+	}):output()
+
+	if not output then
+		zoom_error(Err("Failed to start `magick`, error: %s", err))
+	elseif not output.status.success then
+		zoom_error(Err("`magick` exited with error code %s: %s", output.status.code, output.stderr))
+	elseif save_image_level(view.url, view.level, level) then
+		ya.image_show(Url(tmp), area)
+	end
+end
+
+function M:entry(job)
+	local action = job.args[1]
+	if action == "reload" then
+		return ya.emit("peek", { force = true })
+	elseif action == "image" then
+		return zoom_image(tonumber(job.args[2]) or 0)
+	end
+
+	local file = cx.active.current.hovered
+	local step = math.tointeger(action)
 	if not file or not step then
 		return
 	end
 
 	if file:mime() ~= "application/pdf" then
-		return ya.emit("plugin", { "zoom", tostring(step) })
+		return ya.emit("plugin", { "preview-tools", "image " .. tostring(step), mode = "async" })
 	end
 
 	if ya.pdf_preview then
@@ -114,12 +220,7 @@ local function zoom_view(job, cache, zoom)
 		return nil, err
 	end
 
-	local cw, ch = rt.term.cell_size()
-	local max_w, max_h = rt.preview.max_width, rt.preview.max_height
-	if cw and ch then
-		max_w = math.min(max_w, math.floor(job.area.w * cw))
-		max_h = math.min(max_h, math.floor(job.area.h * ch))
-	end
+	local max_w, max_h = preview_size(job.area)
 
 	local fit = math.min(1, max_w / info.w, max_h / info.h)
 	local factor = fit * zoom / 100

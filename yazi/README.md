@@ -6,4 +6,4 @@ Install Poppler's `pdfinfo`, `pdftoppm`, and `pdftotext` on the server. FFmpeg p
 
 Yazi renders the first page of nearby PDFs at preview resolution in the background, one file at a time. Selecting a PDF uses that page when it is already prepared.
 
-Use `+` or `=` to zoom in and `-` to zoom out. At zoomed-in levels, the wheel scrolls the page. At fit, it changes pages. Drag over text to select it and release to copy.
+Use `+` or `=` to zoom in, `-` to zoom out, and `Ctrl-R` to reload the preview. Image zoom uses ImageMagick. In PDFs, the wheel changes pages at fit and scrolls the page when zoomed in. Drag over PDF text and release to copy it to the terminal client's clipboard.

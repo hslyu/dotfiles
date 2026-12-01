@@ -25,8 +25,8 @@ prepend_rules = [
 
 [plugin]
 prepend_preloaders = [
-  { mime = "application/pdf", run = "pdf-lite" },
+  { mime = "application/pdf", run = "preview-tools" },
 ]
 prepend_previewers = [
-  { mime = "application/pdf", run = "pdf-lite" },
+  { mime = "application/pdf", run = "preview-tools" },
 ]
