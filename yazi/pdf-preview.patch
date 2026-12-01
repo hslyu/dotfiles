@@ -261,10 +261,10 @@ index 0108081..6f3c352 100644
  
 diff --git a/yazi-adapter/src/pdf.rs b/yazi-adapter/src/pdf.rs
 new file mode 100644
-index 0000000..0b5ef0b
+index 0000000..41cc3ea
 --- /dev/null
 +++ b/yazi-adapter/src/pdf.rs
-@@ -0,0 +1,988 @@
+@@ -0,0 +1,1041 @@
 +mod detail;
 +mod kitty;
 +mod selection;
@@ -303,6 +303,7 @@ index 0000000..0b5ef0b
 +const LEVELS: [u16; 9] = [50, 67, 80, 100, 125, 150, 200, 250, 300];
 +const FIT: usize = 3;
 +const DETAIL_IDLE: Duration = Duration::from_millis(45);
++const DETAIL_CACHE_SIZE: usize = 2;
 +const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(90);
 +const WHEEL_REVERSAL_WINDOW: Duration = Duration::from_millis(120);
 +
@@ -318,6 +319,7 @@ index 0000000..0b5ef0b
 +	jpeg: Arc<Vec<u8>>,
 +	text: Mutex<Option<Text>>,
 +	views: Mutex<VecDeque<Raster>>,
++	details: Mutex<VecDeque<(Plan, Arc<Rendered>)>>,
 +	fitted: tokio::sync::Mutex<Option<([u32; 2], Arc<Fitted>)>>,
 +}
 +
@@ -355,6 +357,7 @@ index 0000000..0b5ef0b
 +			jpeg: Arc::new(jpeg),
 +			text: Mutex::new(None),
 +			views: Mutex::new(VecDeque::new()),
++			details: Mutex::new(VecDeque::new()),
 +			fitted: tokio::sync::Mutex::new(None),
 +		});
 +		{
@@ -365,6 +368,7 @@ index 0000000..0b5ef0b
 +			if let Some(p) = state.cached(&page.key) {
 +				return Ok(p);
 +			}
++			state.cancel_render();
 +			state.page = Some(Arc::clone(&page));
 +		}
 +
@@ -399,6 +403,22 @@ index 0000000..0b5ef0b
 +		let raster = Arc::new(raster);
 +		*cached = Some((size, Arc::clone(&raster)));
 +		raster
++	}
++
++	fn detail(&self, plan: Plan) -> Option<Arc<Rendered>> {
++		let mut details = self.details.lock().unwrap();
++		let index = details.iter().position(|(key, _)| *key == plan)?;
++		let entry = details.remove(index)?;
++		let raster = Arc::clone(&entry.1);
++		details.push_front(entry);
++		Some(raster)
++	}
++
++	fn remember_detail(&self, plan: Plan, raster: Arc<Rendered>) {
++		let mut details = self.details.lock().unwrap();
++		details.retain(|(key, _)| *key != plan);
++		details.push_front((plan, raster));
++		details.truncate(DETAIL_CACHE_SIZE);
 +	}
 +
 +	async fn view_jpeg(&self, geo: Geometry) -> Result<Arc<Vec<u8>>> {
@@ -619,10 +639,11 @@ index 0000000..0b5ef0b
 +struct Detail {
 +	plan: Plan,
 +	size: [u32; 2],
-+	surface: Option<Surface>,
++	surface: Option<Arc<Surface>>,
 +}
 +
 +struct DetailRequest {
++	page: Arc<Page>,
 +	plan: Plan,
 +	task: JoinHandle<()>,
 +}
@@ -814,11 +835,28 @@ index 0000000..0b5ef0b
 +		let ctx = kitty_view.ctx;
 +		let fitted = &kitty_view.fitted;
 +		let plan = Plan::new(geo, position);
++		let requested = if geo.zoom == 100 {
++			Geometry::new(geo.viewport, geo.source, LEVELS[FIT + 1], position)
++				.and_then(|next| Plan::new(next, position))
++		} else {
++			plan
++		};
 +		let mut out = String::new();
 +		let same_page = self
 +			.resident
 +			.as_ref()
 +			.is_some_and(|r| r.client == ctx.client && r.key == page.key && r.size == fitted.size);
++		if same_page
++			&& let Some(plan) = plan
++			&& self.detail.as_ref().is_none_or(|detail| plan.improves(detail.plan))
++			&& let Some(raster) = page.detail(plan)
++			&& let Some(crop) = plan.crop(geo, raster.size)
++			&& self.publish_detail(ctx, geo, plan, crop, &raster).is_ok()
++		{
++			self.cancel_render();
++			self.set_view(page, geo, Some(kitty_view));
++			return Ok(());
++		}
 +		let detail_crop = match (same_page, plan, &self.detail) {
 +			(true, Some(_), Some(detail)) => detail.plan.crop(geo, detail.size),
 +			_ => None,
@@ -830,7 +868,7 @@ index 0000000..0b5ef0b
 +			|| self
 +				.detail_request
 +				.as_ref()
-+				.is_some_and(|req| !plan.is_some_and(|plan| plan.same_sampling(req.plan)))
++				.is_some_and(|req| !requested.is_some_and(|plan| plan.same_sampling(req.plan)))
 +		{
 +			self.cancel_render();
 +		}
@@ -871,14 +909,16 @@ index 0000000..0b5ef0b
 +			self.resident =
 +				Some(Resident { client: ctx.client, key: page.key.clone(), size: fitted.size });
 +		}
-+		if let Some(plan) = plan {
++		if let Some(plan) = requested
++			&& (geo.zoom != 100 || page.detail(plan).is_none())
++		{
 +			self.request_detail(plan, &page);
 +		}
 +		self.set_view(page, geo, Some(kitty_view));
 +		Ok(())
 +	}
 +
-+	fn request_detail(&mut self, plan: Plan, page: &Page) {
++	fn request_detail(&mut self, plan: Plan, page: &Arc<Page>) {
 +		if self.detail_request.is_some()
 +			|| self.detail.as_ref().is_some_and(|detail| !plan.improves(detail.plan))
 +		{
@@ -890,7 +930,7 @@ index 0000000..0b5ef0b
 +			let raster = plan.render(&pdf, index, true).await;
 +			STATE.lock().unwrap().finish_detail(tokio::task::id(), raster);
 +		});
-+		self.detail_request = Some(DetailRequest { plan, task });
++		self.detail_request = Some(DetailRequest { page: Arc::clone(page), plan, task });
 +	}
 +
 +	fn finish_detail(&mut self, task_id: Id, raster: Result<Rendered>) {
@@ -899,55 +939,68 @@ index 0000000..0b5ef0b
 +			return;
 +		}
 +		let mut plan = request.plan;
++		let page = Arc::clone(&request.page);
 +		self.detail_request = None;
++		let Ok(rendered) = raster else { return };
++		let rendered = Arc::new(rendered);
++		page.remember_detail(plan, Arc::clone(&rendered));
 +		let Some(view) = &self.view else { return };
 +		let geo = view.geometry;
 +		if !FOCUSED.load(Ordering::Relaxed)
-+			|| !self.is_current(&view.page)
++			|| !Arc::ptr_eq(&page, &view.page)
++			|| !self.is_current(&page)
 +			|| geo.zoom != self.scale(&view.page.pdf)
 +		{
 +			return;
 +		}
-+		let Some(KittyView { ctx, fitted }) = &view.kitty else { return };
-+		let Ok(Rendered { mut encoded, mut size, surface }) = raster else { return };
++		let Some(KittyView { ctx, fitted }) = view.kitty.clone() else { return };
 +		let position = self.pan.as_ref().map_or(0.5, |(_, position)| *position);
-+		if let Some(next) = Plan::new(geo, position)
-+			&& next != plan
-+			&& let Some(surface) = &surface
++		let Some(next) = Plan::new(geo, position) else { return };
++		let updated = if next != plan
++			&& let Some(surface) = &rendered.surface
 +			&& let Ok(cached) = surface.strip(next, 0, next.size()[1])
 +		{
 +			plan = next;
-+			size = next.size();
-+			encoded = cached;
-+		}
-+		let Some(crop) = plan.crop(geo, size) else { return };
-+
-+		let id = self.image_id + 1;
-+		let mut out = String::new();
-+		if self.detail.is_none() {
-+			kitty::delete(&mut out, self.image_id, false);
-+		}
-+		ctx.place(&mut out, id, geo.area, crop);
-+		if Canvas::publish(
-+			&mut self.detail_canvas,
-+			*ctx,
-+			id,
-+			&encoded,
-+			size,
-+			Self::detail_capacity(geo, size),
-+			&out,
-+		)
-+		.is_ok()
-+		{
-+			self.detail = Some(Detail { plan, size, surface });
++			Some(Rendered { encoded: cached, size: next.size(), surface: Some(Arc::clone(surface)) })
 +		} else {
++			None
++		};
++		let raster = updated.as_ref().unwrap_or(&rendered);
++		let Some(crop) = plan.crop(geo, raster.size) else { return };
++
++		if self.publish_detail(ctx, geo, plan, crop, raster).is_err() {
 +			self.detail = None;
 +			self.detail_canvas = None;
 +			let mut cleanup = String::new();
-+			kitty::delete(&mut cleanup, id, true);
++			kitty::delete(&mut cleanup, self.image_id + 1, true);
 +			ctx.place(&mut cleanup, self.image_id, geo.area, geo.fitted_crop(fitted.size));
 +			_ = kitty::flush(&cleanup);
 +		}
++	}
++
++	fn publish_detail(
++		&mut self,
++		ctx: Context,
++		geo: Geometry,
++		plan: Plan,
++		crop: [u32; 4],
++		raster: &Rendered,
++	) -> Result<()> {
++		let id = self.image_id + 1;
++		let mut out = String::new();
++		kitty::delete(&mut out, self.image_id, false);
++		ctx.place(&mut out, id, geo.area, crop);
++		Canvas::publish(
++			&mut self.detail_canvas,
++			ctx,
++			id,
++			&raster.encoded,
++			raster.size,
++			Self::detail_capacity(geo, raster.size),
++			&out,
++		)?;
++		self.detail = Some(Detail { plan, size: raster.size, surface: raster.surface.clone() });
++		Ok(())
 +	}
 +
 +	fn detail_capacity(geo: Geometry, size: [u32; 2]) -> [u32; 2] {
@@ -1057,12 +1110,12 @@ index 0000000..0b5ef0b
 +	state.zoom = Some((path, new));
 +	state.wheel_scroll = None;
 +	state.cancel_drag_scroll();
-+	state.cancel_render();
 +	if let Some((page, kitty, viewport)) = visible
 +		&& let Some((geo, position)) = state.visible_geometry(viewport, &page)
 +	{
 +		return state.draw_kitty(kitty, page, geo, position).is_err();
 +	}
++	state.cancel_render();
 +	true
 +}
 +
@@ -1255,11 +1308,11 @@ index 0000000..0b5ef0b
 +}
 diff --git a/yazi-adapter/src/pdf/detail.rs b/yazi-adapter/src/pdf/detail.rs
 new file mode 100644
-index 0000000..a1d2d4f
+index 0000000..9f0a1a2
 --- /dev/null
 +++ b/yazi-adapter/src/pdf/detail.rs
 @@ -0,0 +1,385 @@
-+use std::{io::Cursor, path::Path, process::Stdio, time::Duration};
++use std::{io::Cursor, path::Path, process::Stdio, sync::Arc, time::Duration};
 +
 +use anyhow::{Result, ensure};
 +use image::{
@@ -1299,7 +1352,7 @@ index 0000000..a1d2d4f
 +pub(super) struct Rendered {
 +	pub encoded: Vec<u8>,
 +	pub size: [u32; 2],
-+	pub surface: Option<Surface>,
++	pub surface: Option<Arc<Surface>>,
 +}
 +
 +pub(super) struct Surface {
@@ -1571,12 +1624,12 @@ index 0000000..a1d2d4f
 +		let surface = Surface { plan: raster, height, pixels };
 +		let plan = if scroll { self } else { raster };
 +		if let Ok(encoded) = encode_webp(surface.rows(plan, 0, h)?, w, h).await {
-+			return Ok(Rendered { encoded, size: [w, h], surface: scroll.then_some(surface) });
++			return Ok(Rendered { encoded, size: [w, h], surface: scroll.then(|| Arc::new(surface)) });
 +		}
 +		tokio::task::spawn_blocking(move || {
 +			let _permit = permit;
 +			let encoded = surface.strip(plan, 0, h)?;
-+			Ok(Rendered { encoded, size: [w, h], surface: scroll.then_some(surface) })
++			Ok(Rendered { encoded, size: [w, h], surface: scroll.then(|| Arc::new(surface)) })
 +		})
 +		.await?
 +	}
