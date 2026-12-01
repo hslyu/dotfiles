@@ -84,6 +84,8 @@ linux-gnu*)
 	;;
 esac
 
-bash "${CURRENT_DIR}/codex/install-fallback.sh" --if-available
+if [[ -x "$HOME/.local/lib/node_modules/@openai/codex/bin/codex.js" ]]; then
+	python3 "${CURRENT_DIR}/codex/update.py" --launchers-only
+fi
 
 echo "[dotfiles] Symlinks created."

@@ -116,71 +116,48 @@ def atomic_link(source, destination):
         temporary.unlink(missing_ok=True)
 
 
-def legacy_npm(path):
-    try:
-        return b'codex-fallback/npm-hook.mjs' in path.read_bytes()[:4096]
-    except OSError:
-        return False
-
-
 def npm_command(prefix):
     current=shutil.which('npm',path=str(prefix/'bin')+os.pathsep+os.environ.get('PATH',''))
     if not current: raise RuntimeError('npm is missing; install Node.js 20+ first')
-    current=Path(current)
-    if legacy_npm(current):
-        saved=prefix/'share/codex-fallback/.native-npm'
-        if not saved.is_file(): raise RuntimeError('Cannot resolve the original npm behind the old hook')
-        current=Path(saved.read_text().strip())
-    if not current.is_file() or not os.access(current,os.X_OK) or legacy_npm(current):
-        raise RuntimeError('Cannot execute the original npm')
-    return current.resolve()
+    return Path(current).resolve()
 
 
 def find_native(prefix):
-    saved=prefix/'share/codex-fallback/.native-codex'
-    candidates=[os.environ.get('CODEX_FALLBACK_NATIVE')]
-    # npm --prefix installs here; prefer that result over an older saved path.
-    candidates.append(str(prefix/'lib/node_modules/@openai/codex/bin/codex.js'))
-    if saved.is_file(): candidates.append(saved.read_text().strip())
-    for candidate in filter(None,candidates):
-        path=Path(candidate)
-        try:
-            with path.open('rb') as executable: prefix_bytes=executable.read(2048)
-            if os.access(path,os.X_OK) and b'codex-fallback.mjs' not in prefix_bytes:
-                return str(path.resolve(strict=True))
-        except OSError:
-            pass
-    raise RuntimeError('Native Codex not found; run this command without --no-upgrade first')
+    native=prefix/'lib/node_modules/@openai/codex/bin/codex.js'
+    if not native.is_file() or not os.access(native,os.X_OK):
+        raise RuntimeError('Native Codex not found; run codex-update to install it')
+    return str(native.resolve())
 
 
 def restore_codex(prefix):
-    wrapper=prefix/'bin/codex-fallback'
-    if wrapper.is_file(): atomic_link(wrapper,prefix/'bin/codex')
+    launcher=prefix/'share/codex-inline/inline.mjs'
+    if launcher.is_file(): atomic_link(launcher,prefix/'bin/codex')
 
 
 def install(prefix,native):
-    runtime=prefix/'share/codex-fallback'
-    router=runtime/'codex-fallback.mjs'
-    # Preserve an installed router's account/model customizations. Bootstrap
-    # from dotfiles only if it has no inline-rendering integration yet.
-    if not router.is_file() or 'prepareInline' not in router.read_text():
-        run(['bash',str(HERE.parent/'install-fallback.sh'),'--prefix',str(prefix),
-             '--native',native,'--no-shell'])
-    shutil.copy2(HERE.parent/'fallback/inline.mjs',runtime/'inline.mjs')
-    (runtime/'.native-codex').write_text(native+'\n')
-    (runtime/'.native-codex').chmod(0o600)
     inline=prefix/'share/codex-inline'
     inline.mkdir(parents=True,exist_ok=True)
+    launcher=inline/'inline.mjs'
+    with tempfile.NamedTemporaryFile(prefix='.inline-',dir=inline,delete=False) as temporary:
+        temporary_path=Path(temporary.name)
+        try:
+            temporary.write((HERE/'inline.mjs').read_bytes())
+            temporary.close()
+            temporary_path.chmod(0o755)
+            temporary_path.replace(launcher)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    atomic_link(native,prefix/'bin/codex-native')
+    for account in ('codex1','codex2','codex-personal'):
+        atomic_link(HERE.parent/account,prefix/'bin'/account)
     # Keep the old renderer path valid for TUI clients that are still running.
     atomic_link(HERE/'render.py',inline/'render.py')
     atomic_link(Path(__file__).resolve(),inline/'update.py')
     atomic_link(Path(__file__).resolve(),prefix/'bin/codex-update')
     restore_codex(prefix)
-    # One-time migration from copied build sources and the npm-wide hook.
+    # One-time migration from copied build sources.
     obsolete=[inline/name for name in ['manage.py','patch.py','inline_media.rs',
         'inline_kitty.rs','inline_raster.rs','raster.Cargo.toml']]
-    obsolete += [runtime/name for name in ['npm-hook.mjs','inline-update.mjs',
-        '.npm-launcher','.npm-original-entry','.native-npm']]
     existing=[path for path in obsolete if path.exists() or path.is_symlink()]
     if existing:
         backup=Path(tempfile.mkdtemp(prefix='updater-migration-',dir=CACHE))
@@ -197,11 +174,8 @@ def update(prefix,version='latest',*,no_upgrade=False,adopt=None,adopt_fingerpri
     with (CACHE/'update.lock').open('w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         try:
-            old_npm=prefix/'bin/npm'
-            if not no_upgrade or legacy_npm(old_npm):
-                npm=npm_command(prefix)
-                if legacy_npm(old_npm): atomic_link(npm,old_npm)
             if not no_upgrade:
+                npm=npm_command(prefix)
                 run([str(npm),'install','--global',f'@openai/codex@{version}',
                      '--prefix',str(prefix)])
             native=find_native(prefix)
@@ -219,12 +193,19 @@ def main():
     parser.add_argument('--prefix',type=Path,default=Path.home()/'.local')
     parser.add_argument('--version',default='latest',help='Codex version to install (default: latest)')
     parser.add_argument('--no-upgrade',action='store_true',help='Apply the patch to the installed Codex without running npm')
+    parser.add_argument('--launchers-only',action='store_true',help='Install launchers for the installed Codex without building')
     parser.add_argument('--native',help=argparse.SUPPRESS)
     parser.add_argument('--adopt',help=argparse.SUPPRESS)
     parser.add_argument('--adopt-fingerprint',help=argparse.SUPPRESS)
     parser.add_argument('--cached-only',action='store_true',help=argparse.SUPPRESS)
     args=parser.parse_args()
-    if args.native:
+    if args.launchers_only:
+        prefix=args.prefix.expanduser().resolve()
+        CACHE.mkdir(parents=True,exist_ok=True)
+        with (CACHE/'update.lock').open('w') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            install(prefix,find_native(prefix))
+    elif args.native:
         destination=prepare(args.native,args.adopt,cached_only=args.cached_only,adopt_fingerprint=args.adopt_fingerprint)
         if destination is not None:print(destination)
         elif args.cached_only:raise SystemExit(2)

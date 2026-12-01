@@ -12,7 +12,7 @@ codex-update --no-upgrade
 
 The updater downloads the requested npm release (`--version VERSION` is optional),
 builds or reuses the matching patched Codex, and restores the launcher.
-Existing router/account settings are preserved. npm is not wrapped.
+The launcher starts Codex directly with the selected account settings.
 Launching a session only checks the cache; builds run through the updater.
 The last installed build remains active while sources are edited or rebuilt.
 Each build applies a fixed source snapshot and is activated only after success.
@@ -29,21 +29,15 @@ sudo apt-get install python3-pil texlive-latex-extra texlive-publishers poppler-
 Missing math dependencies leave the upstream text-math fallback available.
 Restart Codex after an update.
 
-There is one updater, `../update.py`. Installed support consists of two symlinks
-in `~/.local/share/codex-inline`: `update.py` and `render.py`. Source stays in
-dotfiles; compiled binaries and build caches stay in `~/.cache/codex-inline`.
+There is one updater, `../update.py`. The launcher and links to `update.py`
+and `render.py` live in `~/.local/share/codex-inline`. Compiled binaries and
+build caches stay in `~/.cache/codex-inline`.
 Keep this checkout available after installation.
 
-After committing and pushing the changes to `origin/main`, deploy to SSH hosts:
-
-```sh
-bash ~/dotfiles/codex/deploy-fallback.sh snu9
-```
-
-Deployment installs the router and builds the patch for each target's existing
-Codex version, using a separate release checkout to preserve local dotfiles edits.
-Required build tools and optional math dependencies must be installed on the
-target first. No login credentials or compiled binaries are copied between hosts.
+To deploy the patch to an SSH host, push the desired commit to `origin/main`
+and run `bash ~/dotfiles/codex/deploy-inline.sh SSH_HOST`. The script builds
+against the host's installed Codex version from a separate release checkout.
+Pass `--launchers-only` before the host name to keep its active patched build.
 
 - `patch.py` connects the renderer to Codex Markdown, viewed images, terminal
   redraw and focus events. Source changes are fingerprinted by the updater.

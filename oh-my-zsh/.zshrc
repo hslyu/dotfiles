@@ -156,11 +156,5 @@ fpath+=~/.zfunc
 alias gpu0="CUDA_VISIBLE_DEVICES=0"
 alias gpu1="CUDA_VISIBLE_DEVICES=1"
 
-# >>> codex-fallback dotfiles >>>
-if [ -r "$HOME/.local/share/codex-fallback/shell.sh" ]; then
-  . "$HOME/.local/share/codex-fallback/shell.sh"
-fi
-# <<< codex-fallback dotfiles <<<
-
 # Launch Antigravity CLI with automatic tool approval (YOLO mode).
 alias agy='agy --dangerously-skip-permissions'
