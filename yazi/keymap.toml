@@ -1,17 +1,17 @@
 [[mgr.prepend_keymap]]
 on = "+"
-run = "plugin zoom 1"
-desc = "Zoom in image preview"
+run = "plugin pdf-lite 1"
+desc = "Zoom in PDF or image preview"
 
 [[mgr.prepend_keymap]]
 on = "="
-run = "plugin zoom 1"
-desc = "Zoom in image preview"
+run = "plugin pdf-lite 1"
+desc = "Zoom in PDF or image preview"
 
 [[mgr.prepend_keymap]]
 on = "-"
-run = "plugin zoom -1"
-desc = "Zoom out image preview"
+run = "plugin pdf-lite -1"
+desc = "Zoom out PDF or image preview"
 
 [[mgr.prepend_keymap]]
 on = "<C-r>"

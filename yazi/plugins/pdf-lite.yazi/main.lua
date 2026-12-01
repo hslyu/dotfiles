@@ -1,4 +1,32 @@
+--- @sync entry
+
 local M = {}
+
+local zoom_levels = { 50, 67, 80, 100, 125, 150, 200, 250, 300 }
+local fit_level = 4
+
+local get_zoom = ya.sync(function(state, url)
+	return zoom_levels[state.zoom_url == url and state.zoom_level or fit_level]
+end)
+
+function M:entry(job)
+	local file = cx.active.current.hovered
+	local step = math.tointeger(job.args[1])
+	if not file or not step then
+		return
+	end
+
+	if file:mime() ~= "application/pdf" then
+		return ya.emit("plugin", { "zoom", tostring(step) })
+	end
+
+	local level = self.zoom_url == file.url and self.zoom_level or fit_level
+	local next_level = ya.clamp(1, level + step, #zoom_levels)
+	if next_level ~= level then
+		self.zoom_url, self.zoom_level = Url(file.url), next_level
+		ya.emit("peek", { force = true, only_if = file.url })
+	end
+end
 
 local function preview_cache(job)
 	local cache = ya.file_cache(job)
@@ -8,7 +36,7 @@ local function preview_cache(job)
 	end
 end
 
-local function render_page(job, cache, scale)
+local function render_page(job, cache, scale, crop)
 	if fs.cha(cache) then
 		return true
 	end
@@ -23,8 +51,9 @@ local function render_page(job, cache, scale)
 			"-singlefile",
 			"-scale-to", scale,
 			"-jpeg", "-jpegopt", "quality=" .. rt.preview.image_quality,
-			tostring(job.file.path),
 		})
+		:arg(crop or {})
+		:arg(tostring(job.file.path))
 		:output()
 
 	if not output then
@@ -49,6 +78,37 @@ local function render_page(job, cache, scale)
 	return ok, write_err
 end
 
+local function zoom_view(job, cache, zoom)
+	local info, err = ya.image_info(cache)
+	if not info then
+		return nil, err
+	end
+
+	local cw, ch = rt.term.cell_size()
+	local max_w, max_h = rt.preview.max_width, rt.preview.max_height
+	if cw and ch then
+		max_w = math.min(max_w, math.floor(job.area.w * cw))
+		max_h = math.min(max_h, math.floor(job.area.h * ch))
+	end
+
+	local fit = math.min(1, max_w / info.w, max_h / info.h)
+	local factor = fit * zoom / 100
+	local width = math.max(1, math.floor(info.w * factor + 0.5))
+	local height = math.max(1, math.floor(info.h * factor + 0.5))
+	local view_w = math.max(1, math.min(width, max_w))
+	local view_h = math.max(1, math.min(height, max_h))
+	local scale = math.max(width, height)
+	local view = Url(cache .. string.format(".zoom-%d-%dx%d.jpg", scale, view_w, view_h))
+	local left = math.floor((width - view_w) / 2)
+	local top = math.floor((height - view_h) / 2)
+	local crop = { "-x", left, "-y", top, "-W", view_w, "-H", view_h }
+	local ok, render_err = render_page(job, view, scale, crop)
+	if ok and not render_err then
+		return view
+	end
+	return nil, render_err
+end
+
 function M:peek(job)
 	local cache, scale = preview_cache(job)
 	if not cache then
@@ -60,6 +120,14 @@ function M:peek(job)
 		return ya.emit("peek", { bound - 1, only_if = job.file.url, upper_bound = true })
 	elseif not ok or err then
 		return ya.preview_widget(job, err)
+	end
+
+	local zoom = get_zoom(Url(job.file.url))
+	if zoom ~= 100 then
+		cache, err = zoom_view(job, cache, zoom)
+		if not cache then
+			return ya.preview_widget(job, err)
+		end
 	end
 
 	local _, show_err = ya.image_show(cache, job.area)
