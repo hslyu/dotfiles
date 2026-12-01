@@ -36,12 +36,28 @@ local function preview_cache(job)
 	end
 end
 
+local function publish_jpeg(cache, jpeg)
+	local tmp, create_err = fs.unique("file", Url(cache .. ".tmp"))
+	if not tmp then
+		return false, create_err
+	end
+
+	local ok, err = fs.write(tmp, jpeg)
+	if ok then
+		ok, err = fs.rename(tmp, cache)
+	end
+	if not ok then
+		fs.remove("file", tmp)
+	end
+	return ok, err
+end
+
 local function render_page(job, cache, scale, crop)
 	if fs.cha(cache) then
 		return true
 	end
 
-	-- Read Poppler's JPEG from stdout and publish it atomically for peek and preload.
+	-- Read Poppler's JPEG from stdout before publishing it to the shared cache.
 	-- stylua: ignore
 	local output, err = Command("pdftoppm")
 		:env("LC_ALL", "C")
@@ -63,19 +79,28 @@ local function render_page(job, cache, scale, crop)
 		return true, Err("Failed to convert PDF to image, stderr: %s", output.stderr), pages
 	end
 
-	local tmp, create_err = fs.unique("file", Url(cache .. ".tmp"))
-	if not tmp then
-		return false, create_err
-	end
+	return publish_jpeg(cache, output.stdout)
+end
 
-	local ok, write_err = fs.write(tmp, output.stdout)
-	if ok then
-		ok, write_err = fs.rename(tmp, cache)
+local function resize_view(cache, info, factor, width, height)
+	local crop_w = math.min(info.w, math.max(1, math.floor(width / factor + 0.5)))
+	local crop_h = math.min(info.h, math.max(1, math.floor(height / factor + 0.5)))
+	local left = math.floor((info.w - crop_w) / 2)
+	local top = math.floor((info.h - crop_h) / 2)
+	local filter = string.format("crop=%d:%d:%d:%d:exact=1,scale=%d:%d:flags=bicubic",
+		crop_w, crop_h, left, top, width, height)
+
+	-- stylua: ignore
+	local output = Command("ffmpeg"):arg({
+		"-nostdin", "-loglevel", "error",
+		"-threads", "1", "-i", tostring(cache),
+		"-filter_threads", "1", "-vf", filter,
+		"-frames:v", "1", "-threads", "1",
+		"-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "pipe:1",
+	}):output()
+	if output and output.status.success and #output.stdout > 0 then
+		return output.stdout
 	end
-	if not ok then
-		fs.remove("file", tmp)
-	end
-	return ok, write_err
 end
 
 local function zoom_view(job, cache, zoom)
@@ -98,11 +123,21 @@ local function zoom_view(job, cache, zoom)
 	local view_w = math.max(1, math.min(width, max_w))
 	local view_h = math.max(1, math.min(height, max_h))
 	local scale = math.max(width, height)
-	local view = Url(cache .. string.format(".zoom-%d-%dx%d.jpg", scale, view_w, view_h))
-	local left = math.floor((width - view_w) / 2)
-	local top = math.floor((height - view_h) / 2)
-	local crop = { "-x", left, "-y", top, "-W", view_w, "-H", view_h }
-	local ok, render_err = render_page(job, view, scale, crop)
+	local view = Url(cache .. string.format(".zoom-raster-%d-%dx%d.jpg", scale, view_w, view_h))
+	if fs.cha(view) then
+		return view
+	end
+
+	local ok, render_err
+	local jpeg = resize_view(cache, info, factor, view_w, view_h)
+	if jpeg then
+		ok, render_err = publish_jpeg(view, jpeg)
+	else
+		local left = math.floor((width - view_w) / 2)
+		local top = math.floor((height - view_h) / 2)
+		local crop = { "-x", left, "-y", top, "-W", view_w, "-H", view_h }
+		ok, render_err = render_page(job, view, scale, crop)
+	end
 	if ok and not render_err then
 		return view
 	end
