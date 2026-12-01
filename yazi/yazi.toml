@@ -22,3 +22,11 @@ prepend_rules = [
   { url = "*.pdf", use = "ropen_pdf" },
   { url = "*", use = "ropen" },
 ]
+
+[plugin]
+prepend_preloaders = [
+  { mime = "application/pdf", run = "pdf-lite" },
+]
+prepend_previewers = [
+  { mime = "application/pdf", run = "pdf-lite" },
+]
