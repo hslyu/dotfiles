@@ -261,10 +261,10 @@ index 0108081..6f3c352 100644
  
 diff --git a/yazi-adapter/src/pdf.rs b/yazi-adapter/src/pdf.rs
 new file mode 100644
-index 0000000..03ccf45
+index 0000000..9e68548
 --- /dev/null
 +++ b/yazi-adapter/src/pdf.rs
-@@ -0,0 +1,1118 @@
+@@ -0,0 +1,1115 @@
 +mod detail;
 +mod kitty;
 +mod selection;
@@ -293,7 +293,7 @@ index 0000000..03ccf45
 +use yazi_emulator::Dimension;
 +
 +use self::{
-+	detail::{DETAIL_JPEG, DETAIL_MAX_SIDE, Plan, Rendered, Surface},
++	detail::{DETAIL_MAX_SIDE, Plan, Rendered, Surface},
 +	kitty::{Canvas, Context},
 +	selection::Highlight,
 +	text::{Bounds, Text},
@@ -354,13 +354,9 @@ index 0000000..03ccf45
 +			return Ok(PreviewPage::Ready(page));
 +		}
 +
-+		let size = if let Some(size) = Fitted::cached_size(&key) {
-+			size
-+		} else {
-+			match read_page_size(&pdf, index).await? {
-+				PreviewPage::Ready(size) => size,
-+				PreviewPage::End(pages) => return Ok(PreviewPage::End(pages)),
-+			}
++		let size = match read_page_size(&key, &pdf, index).await? {
++			PreviewPage::Ready(size) => size,
++			PreviewPage::End(pages) => return Ok(PreviewPage::End(pages)),
 +		};
 +		let page = Arc::new(Self {
 +			key,
@@ -444,7 +440,7 @@ index 0000000..03ccf45
 +				let Rendered { encoded, size, .. } = plan.render(pdf, index, false).await?;
 +				(encoded, size)
 +			}
-+			PreviewEncoding::Inline => plan.render_jpeg(pdf, index, DETAIL_JPEG).await?,
++			PreviewEncoding::Inline => plan.render_jpeg(pdf, index).await?,
 +		};
 +		let fitted = Arc::new(Self { key: key.to_path_buf(), source, plan, encoding, size, encoded });
 +		let mut cache = FITTED_CACHE.lock().unwrap();
@@ -462,20 +458,17 @@ index 0000000..03ccf45
 +	}
 +	let _permit = PRELOAD_WORKER.acquire().await?;
 +	let Some(ctx) = Context::get(false).await else { return Ok(()) };
-+	let source = if let Some(source) = Fitted::cached_size(&key) {
-+		source
-+	} else {
-+		let PreviewPage::Ready(source) = read_page_size(&pdf, 0).await? else { return Ok(()) };
-+		source
-+	};
-+	let viewport = Viewport::new(area, Some(ctx));
-+	if let Some(geometry) = Geometry::new(viewport, source, 100, 0.5) {
-+		Fitted::get(&key, &pdf, 0, source, Plan::screen(geometry), PreviewEncoding::Kitty).await?;
++	let PreviewPage::Ready(source) = read_page_size(&key, &pdf, 0).await? else { return Ok(()) };
++	if let Some(plan) = Viewport::new(area, Some(ctx)).fit(source) {
++		Fitted::get(&key, &pdf, 0, source, plan, PreviewEncoding::Kitty).await?;
 +	}
 +	Ok(())
 +}
 +
-+async fn read_page_size(pdf: &Path, index: usize) -> Result<PreviewPage<[u32; 2]>> {
++async fn read_page_size(key: &Path, pdf: &Path, index: usize) -> Result<PreviewPage<[u32; 2]>> {
++	if let Some(size) = Fitted::cached_size(key) {
++		return Ok(PreviewPage::Ready(size));
++	}
 +	let number = index.checked_add(1).context("Invalid PDF page number")?.to_string();
 +	let output = timeout(
 +		Duration::from_secs(3),
@@ -552,6 +545,10 @@ index 0000000..03ccf45
 +			.or_else(Dimension::cell_size)
 +			.filter(|&(w, h)| w > 0.0 && h > 0.0);
 +		Self { bounds, cell }
++	}
++
++	fn fit(self, source: [u32; 2]) -> Option<Plan> {
++		Geometry::new(self, source, LEVELS[FIT], 0.5).map(Plan::screen)
 +	}
 +
 +	fn pixels(self) -> (u32, u32) {
@@ -1211,8 +1208,8 @@ index 0000000..03ccf45
 +	let viewport = Viewport::new(area, ctx);
 +
 +	if let Some(ctx) = ctx {
-+		let Some(fit) = Geometry::new(viewport, page.size, 100, 0.5) else { return Ok(None) };
-+		let fitted = page.fitted(Plan::screen(fit), PreviewEncoding::Kitty).await?;
++		let Some(plan) = viewport.fit(page.size) else { return Ok(None) };
++		let fitted = page.fitted(plan, PreviewEncoding::Kitty).await?;
 +		let mut state = STATE.lock().unwrap();
 +		if state.preview == preview
 +			&& let Some((geo, position)) = state.visible_geometry(viewport, &page)
@@ -1385,10 +1382,10 @@ index 0000000..03ccf45
 +}
 diff --git a/yazi-adapter/src/pdf/detail.rs b/yazi-adapter/src/pdf/detail.rs
 new file mode 100644
-index 0000000..12856b7
+index 0000000..cc241d3
 --- /dev/null
 +++ b/yazi-adapter/src/pdf/detail.rs
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,381 @@
 +use std::{io::Cursor, path::Path, process::Stdio, sync::Arc, time::Duration};
 +
 +use anyhow::{Result, ensure};
@@ -1407,7 +1404,6 @@ index 0000000..12856b7
 +use super::{Geometry, LEVELS};
 +
 +pub(super) const DETAIL_MAX_SIDE: u32 = 1980;
-+pub(super) const DETAIL_JPEG: &str = "quality=92,optimize=y,progressive=y";
 +const SCROLL_MAX_HEIGHT: u32 = 5940;
 +const HIGH_MIN_GAIN: f64 = 1.12;
 +const RASTER_LIMIT: u64 = 4_000_000;
@@ -1634,7 +1630,7 @@ index 0000000..12856b7
 +		{
 +			return Ok(raster);
 +		}
-+		let (encoded, size) = self.render_jpeg(file, index, DETAIL_JPEG).await?;
++		let (encoded, size) = self.render_jpeg(file, index).await?;
 +		Ok(Rendered { encoded, size, surface: None })
 +	}
 +
@@ -1746,13 +1742,9 @@ index 0000000..12856b7
 +		)
 +	}
 +
-+	pub(super) async fn render_jpeg(
-+		self,
-+		file: &Path,
-+		index: usize,
-+		options: &str,
-+	) -> Result<(Vec<u8>, [u32; 2])> {
-+		let mut child = self.spawn_renderer(file, index, 1, &["-jpeg", "-jpegopt", options])?;
++	pub(super) async fn render_jpeg(self, file: &Path, index: usize) -> Result<(Vec<u8>, [u32; 2])> {
++		let format = ["-jpeg", "-jpegopt", "quality=92,optimize=y,progressive=y"];
++		let mut child = self.spawn_renderer(file, index, 1, &format)?;
 +		let mut stdout = child.stdout.take().unwrap().take(RASTER_LIMIT + 1);
 +		timeout(Duration::from_secs(3), async {
 +			let mut jpeg = Vec::new();

@@ -35,14 +35,10 @@ function M:entry(job)
 	end
 end
 
-local function preview_cache(job)
-	local cache = ya.file_cache(job)
-	if not cache then
-		return
-	end
+local function preview_cache(key)
 	local scale = math.min(1440, math.max(rt.preview.max_width, rt.preview.max_height))
 	local quality = rt.preview.image_quality
-	return Url(cache .. string.format(".pdf-lite-%d-q%d.jpg", scale, quality)), scale, "quality=" .. quality
+	return Url(key .. string.format(".pdf-lite-%d-q%d.jpg", scale, quality)), scale
 end
 
 local function publish_jpeg(cache, jpeg)
@@ -61,7 +57,7 @@ local function publish_jpeg(cache, jpeg)
 	return ok, err
 end
 
-local function render_page(job, cache, scale, jpegopt, crop)
+local function render_page(job, cache, scale, crop)
 	if fs.cha(cache) then
 		return true
 	end
@@ -75,7 +71,7 @@ local function render_page(job, cache, scale, jpegopt, crop)
 			"-l", job.skip + 1,
 			"-singlefile",
 			"-scale-to", scale,
-			"-jpeg", "-jpegopt", jpegopt,
+			"-jpeg", "-jpegopt", "quality=" .. rt.preview.image_quality,
 		})
 		:arg(crop or {})
 		:arg(tostring(job.file.path))
@@ -145,7 +141,7 @@ local function zoom_view(job, cache, zoom)
 		local left = math.floor((width - view_w) / 2)
 		local top = math.floor((height - view_h) / 2)
 		local crop = { "-x", left, "-y", top, "-W", view_w, "-H", view_h }
-		ok, render_err = render_page(job, view, scale, "quality=" .. rt.preview.image_quality, crop)
+		ok, render_err = render_page(job, view, scale, crop)
 	end
 	if ok and not render_err then
 		return view
@@ -154,11 +150,12 @@ local function zoom_view(job, cache, zoom)
 end
 
 function M:peek(job)
+	local key = ya.file_cache(job)
+	if not key then
+		return
+	end
+
 	if ya.pdf_preview then
-		local key = ya.file_cache(job)
-		if not key then
-			return
-		end
 		local bound, err = ya.pdf_preview(job.file.url, key, job.skip, job.area)
 		if bound then
 			return ya.emit("peek", { bound - 1, only_if = job.file.url, upper_bound = true })
@@ -166,12 +163,8 @@ function M:peek(job)
 		return ya.preview_widget(job, err)
 	end
 
-	local cache, scale, jpegopt = preview_cache(job)
-	if not cache then
-		return
-	end
-
-	local ok, err, bound = render_page(job, cache, scale, jpegopt)
+	local cache, scale = preview_cache(key)
+	local ok, err, bound = render_page(job, cache, scale)
 	if bound and bound > 0 then
 		return ya.emit("peek", { bound - 1, only_if = job.file.url, upper_bound = true })
 	elseif not ok or err then
@@ -199,22 +192,19 @@ function M:seek(job)
 end
 
 function M:preload(job)
-	if ya.pdf_preload then
-		local key = ya.file_cache(job)
-		if key then
-			return ya.pdf_preload(job.file.url, key, job.area)
-		end
-		return true
-	end
-	if ya.pdf_preview then
-		return true
-	end
-	local cache, scale, jpegopt = preview_cache(job)
-	if not cache then
+	local key = ya.file_cache(job)
+	if not key then
 		return true
 	end
 
-	return render_page(job, cache, scale, jpegopt)
+	if ya.pdf_preload then
+		return ya.pdf_preload(job.file.url, key, job.area)
+	elseif ya.pdf_preview then
+		return true
+	end
+
+	local cache, scale = preview_cache(key)
+	return render_page(job, cache, scale)
 end
 
 return M
