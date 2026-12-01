@@ -1,4 +1,4 @@
-# Codex image and math patch
+# Codex image, math and PDF patch
 
 Update Codex and apply the patch:
 
@@ -29,6 +29,31 @@ sudo apt-get install python3-pil texlive-latex-extra texlive-publishers poppler-
 Missing math dependencies leave the upstream text-math fallback available.
 Restart Codex after an update.
 
+On Codex versions with file-preview tabs (0.172+), PDF links open rendered pages
+in the sidebar. Install Poppler (`pdfinfo` and `pdftoppm`, provided by
+`poppler-utils` on Ubuntu) on the host running the CLI. No macOS helper or SSH
+forwarding is needed. PNG, JPEG, GIF and WebP links use the same sidebar viewer.
+Click a file link to open the sidebar. Option-click (Alt-click) runs `ropen`
+using the existing SSH connection to open the file on your computer.
+Use `+` or `=` to zoom in, `-` to zoom out, and `0` to reset to fit (100%).
+Ctrl+wheel (or Alt+wheel) zooms; Shift+wheel pans horizontally. The plain wheel
+scrolls vertically when zoomed in and changes PDF pages at fit.
+Zoom ranges from 25% to 400%. Above 100%, arrows or h/j/k/l pan, and the mouse
+wheel pans vertically. PgUp/PgDn and n/p always change PDF pages; Home/End jump
+to the first/last page. At fit, ↑/↓, j/k, Space and the wheel also change pages.
+Esc closes the preview. Zoom persists between pages; each page starts at the top.
+WezTerm is detected by a terminal identity and graphics probe even if SSH/tmux
+reports `xterm-256color`. Fixed viewports keep the current image visible while
+the replacement uploads, then show the new image before deleting the old one.
+The viewer reads through the existing workspace file RPC and renders at the
+original 2200-pixel preview resolution using quality-90 JPEGs. It passes these
+directly to the graphics cache, avoiding PNG compression and conversion during
+redraw. A page worker preloads neighboring pages. In WezTerm each image is
+uploaded once, and zoom and pan reuse it with a new crop. The SIXEL fallback
+still prepares cropped viewports in a background worker. Temporary files
+are removed after the tab closes and its worker finishes. Rendering has a
+30-second timeout and a 32 MB input limit.
+
 There is one updater, `../update.py`. The launcher and links to `update.py`
 and `render.py` live in `~/.local/share/codex-inline`. Compiled binaries and
 build caches stay in `~/.cache/codex-inline`.
@@ -49,3 +74,5 @@ Pass `--launchers-only` before the host name to keep its active patched build.
   image once and reuses placements/crops; eligible JPEGs keep original bytes.
   Other clients use native SIXEL. All tmux queries have null stdin and timeouts.
 - `render.py` prepares display math.
+- `sidebar_pdf.rs` renders PDF pages with Poppler and uses the existing inline
+  image painter for WezTerm over SSH/tmux.

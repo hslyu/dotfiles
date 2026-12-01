@@ -45,6 +45,8 @@ pub(crate) struct Placement {
     top: u16,
     rows: u16,
     cols: u16,
+    viewport: bool,
+    source_rect: Option<[u32; 4]>,
 }
 impl Placement {
     pub(crate) fn area(&self) -> Rect {
@@ -98,7 +100,7 @@ pub(crate) fn render(
     .to_string();
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Media>>>> = OnceLock::new();
     let mut cache_key = format!("{request}:{cell:?}:{}", geometry.cached());
-    if kind == "image" {
+    if matches!(kind, "image" | "pdf") {
         let path = inline_raster::local_path(source, cwd.unwrap_or(Path::new(".")))?;
         if let Ok(meta) = path.metadata() {
             cache_key.push_str(&format!("{:?}:{}", meta.modified(), meta.len()));
@@ -111,8 +113,11 @@ pub(crate) fn render(
     let media = cache
         .entry(cache_key)
         .or_insert_with(|| {
-            if kind == "image" {
-                return (if geometry.cached() {
+            if matches!(kind, "image" | "pdf") {
+                // PDF pages are already encoded by Poppler. Both painters can
+                // consume JPEG directly; avoid resizing and re-encoding PNG on
+                // the UI thread even when the terminal uses native SIXEL.
+                return (if geometry.cached() || kind == "pdf" {
                     inline_raster::prepare_cached_image
                 } else {
                     inline_raster::prepare_image
@@ -138,12 +143,39 @@ pub(crate) fn render(
                 .flatten()
         })
         .as_ref()?;
-    Some(
-        (0..media.rows)
-            .map(|row| format!("\u{e000}{}:{row:02}:{}\u{e001}", media.key, media.cols))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    Some(media_markers(media))
+}
+
+pub(crate) fn pdf_geometry() -> Option<(CellSize, bool)> {
+    helper()?;
+    let geometry = geometry();
+    Some((geometry.cell?, geometry.cached()))
+}
+
+pub(crate) fn place_viewport(
+    buf: &mut Buffer,
+    area: Rect,
+    key: &str,
+    [x, y, width, height]: [u32; 4],
+) {
+    buf[(area.x, area.y)].set_symbol(&format!(
+        "\u{e002}{key}:{}:{}:{x}:{y}:{width}:{height}",
+        area.width, area.height,
+    ));
+}
+
+pub(crate) fn media_markers(media: &Media) -> String {
+    (0..media.rows)
+        .map(|row| format!("\u{e000}{}:{row:02}:{}\u{e001}", media.key, media.cols))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn viewport_markers(media: &Media) -> String {
+    (0..media.rows)
+        .map(|row| format!("\u{e000}{}:{row:02}:{}:v\u{e001}", media.key, media.cols))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 pub(crate) fn prepare(buffer: &mut Buffer) -> Vec<Placement> {
     if helper().is_none() {
@@ -170,6 +202,38 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
     let area = buffer.area;
     let mut result: Vec<Placement> = Vec::new();
     for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buffer[(x, y)];
+            if let Some(marker) = cell.symbol().strip_prefix('\u{e002}') {
+                let mut fields = marker.split(':');
+                if let (Some(key), Some([cols, rows, left, top, width, height])) = (
+                    fields.next(),
+                    fields
+                        .map(str::parse::<u32>)
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()
+                        .and_then(|values| <[u32; 6]>::try_from(values).ok()),
+                ) && key.len() == 16
+                    && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && (1..=u32::from(area.right() - x).min(240)).contains(&cols)
+                    && (1..=u32::from(area.bottom() - y).min(30)).contains(&rows)
+                    && width > 0
+                    && height > 0
+                {
+                    result.push(Placement {
+                        key: key.to_owned(),
+                        x,
+                        y,
+                        top: 0,
+                        rows: rows as u16,
+                        cols: cols as u16,
+                        viewport: true,
+                        source_rect: Some([left, top, width, height]),
+                    });
+                }
+                cell.reset();
+            }
+        }
         let text: String = (area.left()..area.right())
             .map(|x| buffer[(x, y)].symbol())
             .collect();
@@ -182,7 +246,8 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
         let parts: Vec<_> = text[start + '\u{e000}'.len_utf8()..end]
             .split(':')
             .collect();
-        if parts.len() != 3
+        if !matches!(parts.len(), 3 | 4)
+            || (parts.len() == 4 && parts[3] != "v")
             || parts[0].len() != 16
             || !parts[0].bytes().all(|c| c.is_ascii_hexdigit())
         {
@@ -205,13 +270,15 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
             // cells have no visible meaning and must not erase its pixels.
             buffer[(col, y)].reset();
         }
-        if let Some(previous) = result.last_mut()
-            && previous.key == parts[0]
-            && previous.x == x
-            && previous.y + previous.rows == y
-            && previous.top + previous.rows == top
-            && previous.cols == cols.min(area.right() - x)
-        {
+        if let Some(previous) = result.iter_mut().rev().find(|previous| {
+            previous.source_rect.is_none()
+                && previous.key == parts[0]
+                && previous.x == x
+                && previous.y + previous.rows == y
+                && previous.top + previous.rows == top
+                && previous.cols == cols.min(area.right() - x)
+                && previous.viewport == (parts.len() == 4)
+        }) {
             previous.rows += 1;
         } else {
             result.push(Placement {
@@ -221,6 +288,8 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
                 top,
                 rows: 1,
                 cols: cols.min(area.right() - x),
+                viewport: parts.len() == 4,
+                source_rect: None,
             });
         }
     }
@@ -266,7 +335,10 @@ impl GeometryObserver {
                     // recovers from native tmux redraws and missed focus events.
                     let _ = requests.recv_timeout(std::time::Duration::from_millis(500));
                     while requests.try_recv().is_ok() {}
-                    let request = background.lock().unwrap_or_else(|e| e.into_inner()).requested;
+                    let request = background
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .requested;
                     let next = tmux_geometry().unwrap_or(Geometry {
                         cell: None,
                         tmux: true,
@@ -289,7 +361,10 @@ impl GeometryObserver {
     }
 
     fn snapshot(&self) -> Geometry {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).geometry
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .geometry
     }
 }
 
@@ -367,7 +442,7 @@ fn tmux_geometry() -> Option<Geometry> {
         "-p",
         "-t",
         &pane,
-        "#{client_cell_width}|#{client_cell_height}|#{sixel_support}|#{client_termfeatures}|#{client_termname}|#{session_attached}|#{window_linked}|#{window_active}|#{pane_in_mode}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{window_width}|#{window_height}|#{client_width}|#{client_height}|#{status}|#{status-position}|#{client_tty}|#{client_pid}|#{pane_active}|#{client_flags}|#{allow-passthrough}",
+        "#{client_cell_width}|#{client_cell_height}|#{sixel_support}|#{client_termfeatures}|#{client_termtype}|#{session_attached}|#{window_linked}|#{window_active}|#{pane_in_mode}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{window_width}|#{window_height}|#{client_width}|#{client_height}|#{status}|#{status-position}|#{client_tty}|#{client_pid}|#{pane_active}|#{client_flags}|#{allow-passthrough}",
     ])?;
     if !output.status.success() {
         return None;
@@ -483,6 +558,9 @@ impl Default for Painter {
 }
 impl Painter {
     fn packet(&mut self, cache: &Path, p: &Placement, geometry: Geometry) -> Option<Arc<[u8]>> {
+        if p.source_rect.is_some() {
+            return None;
+        }
         let key = PacketKey {
             media: p.key.clone(),
             top: p.top,
@@ -519,7 +597,7 @@ impl Painter {
             // Only moving text/graphics needs retirement. Replacing the same
             // Kitty placement is atomic and must not expose an empty image.
             let retired = if redraw && context.visible {
-                self.kitty.retire(context)
+                self.kitty.retire(context, placements)
             } else {
                 Vec::new()
             };
@@ -535,7 +613,10 @@ impl Painter {
         PreparedPaint::Native(
             placements
                 .iter()
-                .filter_map(|p| self.packet(cache, p, geometry).map(|packet| (p.clone(), packet)))
+                .filter_map(|p| {
+                    self.packet(cache, p, geometry)
+                        .map(|packet| (p.clone(), packet))
+                })
                 .collect(),
         )
     }
@@ -567,7 +648,12 @@ pub(crate) fn prepare_paint(
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    painter.prepare(&inline_raster::cache_directory(), placements, geometry, redraw)
+    painter.prepare(
+        &inline_raster::cache_directory(),
+        placements,
+        geometry,
+        redraw,
+    )
 }
 
 pub(crate) fn rows_changed(before: &Buffer, after: &Buffer, media: &[Placement]) -> bool {
@@ -616,7 +702,13 @@ pub(crate) fn paint_before(
     writer: &mut impl Write,
     prepared: &PreparedPaint,
 ) -> std::io::Result<()> {
-    if let PreparedPaint::Cached { retired, visible, redraw, .. } = prepared {
+    if let PreparedPaint::Cached {
+        retired,
+        visible,
+        redraw,
+        ..
+    } = prepared
+    {
         if *visible && *redraw && prepared.updates_client() {
             kitty::sync(writer, true)?;
         }
@@ -630,7 +722,12 @@ pub(crate) fn paint_prepared(
     prepared: &PreparedPaint,
 ) -> std::io::Result<()> {
     match prepared {
-        PreparedPaint::Cached { packet, visible, redraw, .. } => {
+        PreparedPaint::Cached {
+            packet,
+            visible,
+            redraw,
+            ..
+        } => {
             // Hidden panes may delete their own IDs, but must never alter the
             // visible pane's global Sync state or its cursor/scroll region.
             if !visible {
@@ -653,7 +750,17 @@ pub(crate) fn paint_prepared(
         }
         PreparedPaint::Native(slices) => {
             for (p, packet) in slices {
-                write!(writer, "\x1b7\x1b[{};{}H", p.y + 1, p.x + 1)?;
+                // An ordinary cell write retires overlapping tmux SIXEL
+                // layers. Without it, each page stays in tmux's image list
+                // and pane focus redraws replay every previously viewed page.
+                write!(
+                    writer,
+                    "\x1b7\x1b[{};{}H \x1b[{};{}H",
+                    p.y + 1,
+                    p.x + 1,
+                    p.y + 1,
+                    p.x + 1
+                )?;
                 writer.write_all(packet)?;
                 writer.write_all(b"\x1b8")?;
             }

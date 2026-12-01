@@ -24,13 +24,166 @@ pub(super) struct Context {
     pub visible: bool,
 }
 
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+
+    fn context() -> Context {
+        Context {
+            client: 42,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 40,
+            visible: true,
+        }
+    }
+
+    fn asset(directory: &Path, key: &str, color: [u8; 3]) {
+        let folder = directory.join(key);
+        std::fs::create_dir_all(&folder).unwrap();
+        image::RgbImage::from_pixel(16, 16, image::Rgb(color))
+            .save(folder.join("image.jpg"))
+            .unwrap();
+        let meta = Media {
+            key: key.into(),
+            cols: 2,
+            rows: 1,
+            cell: [8, 16],
+        };
+        std::fs::write(
+            folder.join("media.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn viewport_replacement_uploads_and_places_before_deleting_old_image() {
+        let dir = tempfile::tempdir().unwrap();
+        asset(dir.path(), "1111111111111111", [255, 0, 0]);
+        asset(dir.path(), "2222222222222222", [0, 0, 255]);
+        let first = Placement {
+            key: "1111111111111111".into(),
+            x: 0,
+            y: 1,
+            top: 0,
+            rows: 1,
+            cols: 2,
+            viewport: true,
+            source_rect: None,
+        };
+        let next = Placement {
+            key: "2222222222222222".into(),
+            ..first.clone()
+        };
+        let mut cache = Cache::default();
+        assert_eq!(cache.frame(dir.path(), &[first], context()).0.len(), 1);
+        assert!(
+            cache.retire(context(), &[next.clone()]).is_empty(),
+            "keep a fixed viewport visible during upload"
+        );
+        let (_, bytes) = cache.frame(dir.path(), &[next.clone()], context());
+        let wire = String::from_utf8(bytes).unwrap();
+        let upload = wire.find("a=t,").unwrap();
+        let place = wire.find("a=p,").unwrap();
+        let delete = wire.find("a=d,").unwrap();
+        assert!(upload < place && place < delete, "{wire}");
+        let moved = Placement {
+            x: 1,
+            ..next.clone()
+        };
+        assert!(
+            !cache.retire(context(), &[moved]).is_empty(),
+            "moving layouts still retire before text moves"
+        );
+        let normal = Placement {
+            viewport: false,
+            ..next
+        };
+        assert!(!cache.retire(context(), &[normal]).is_empty());
+    }
+
+    #[test]
+    fn zoom_updates_the_cached_source_crop_without_an_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        asset(dir.path(), "1111111111111111", [255, 0, 0]);
+        let first = Placement {
+            key: "1111111111111111".into(),
+            x: 0,
+            y: 1,
+            top: 0,
+            rows: 1,
+            cols: 2,
+            viewport: true,
+            source_rect: Some([0, 0, 16, 16]),
+        };
+        let next = Placement {
+            source_rect: Some([4, 2, 8, 12]),
+            cols: 4,
+            ..first.clone()
+        };
+        let mut cache = Cache::default();
+        let (_, initial) = cache.frame(dir.path(), &[first], context());
+        assert!(String::from_utf8_lossy(&initial).contains("a=t,"));
+        assert!(
+            cache
+                .retire(context(), std::slice::from_ref(&next))
+                .is_empty()
+        );
+        let (painted, bytes) = cache.frame(dir.path(), &[next], context());
+        let wire = String::from_utf8(bytes).unwrap();
+        assert_eq!(painted.len(), 1);
+        assert!(wire.contains("x=4,y=2,w=8,h=12,c=4,r=1"));
+        assert!(!wire.contains("a=t,") && !wire.contains("a=d,"));
+    }
+
+    #[test]
+    fn cached_graphics_requires_tmux_wezterm_identity_and_graphics_reply() {
+        let mut fields = [
+            "xterm(390)",
+            "1",
+            "0",
+            "1",
+            "0",
+            "0",
+            "0",
+            "100",
+            "40",
+            "100",
+            "40",
+            "100",
+            "41",
+            "on",
+            "bottom",
+            "/dev/pts/42",
+            "42",
+            "1",
+            "focused",
+            "on",
+        ];
+        assert!(Context::parse(&fields).is_none());
+        fields[0] = "";
+        assert!(Context::parse(&fields).is_none());
+        fields[0] = "WezTerm 20240203-110809-5046fc22";
+        let context = Context::parse(&fields).unwrap();
+        CONFIRMED_CLIENT.store(0, Ordering::Relaxed);
+        assert!(!observe_probe(&response(), None));
+        assert!(!observe_probe(b"", Some(context)));
+        assert!(!context.confirmed());
+        assert!(observe_probe(&response(), Some(context)));
+        assert!(context.confirmed());
+        CONFIRMED_CLIENT.store(0, Ordering::Relaxed);
+    }
+}
+
 impl Context {
     // Fail closed for ambiguous client coordinates (multiple clients, zoomed
     // viewports, linked windows, or disabled passthrough). Native SIXEL remains
     // available in those cases. pane_top already includes a top pane border.
     pub(super) fn parse(fields: &[&str]) -> Option<Self> {
         let [
-            term,
+            term_type,
             attached,
             linked,
             active,
@@ -54,7 +207,10 @@ impl Context {
         else {
             return None;
         };
-        if *term != "wezterm"
+        // tmux already queried the attached terminal's identity, even when
+        // SSH advertises TERM=xterm-256color. A second XTVERSION reply can reach
+        // the pane as keyboard input.
+        if (*term_type != "WezTerm" && !term_type.starts_with("WezTerm "))
             || *attached != "1"
             || *linked != "0"
             || !matches!(*passthrough, "on" | "all")
@@ -127,17 +283,15 @@ fn response() -> Vec<u8> {
 }
 
 pub(super) fn observe_probe(buffer: &[u8], context: Option<Context>) -> bool {
-    if probe_responses(buffer)
+    let Some(context) = context else { return false };
+    if !probe_responses(buffer)
         .iter()
         .any(|(_, _, success)| *success)
     {
-        if let Some(context) = context {
-            CONFIRMED_CLIENT.store(context.client, Ordering::Relaxed);
-        }
-        true
-    } else {
-        false
+        return false;
     }
+    CONFIRMED_CLIENT.store(context.client, Ordering::Relaxed);
+    true
 }
 
 pub(crate) fn filter_probe(buffer: &[u8]) -> Vec<u8> {
@@ -281,6 +435,8 @@ pub(super) struct Cache {
     next_id: u32,
     age: u64,
     bytes: usize,
+    layout: HashMap<u32, Placement>,
+    context: Option<Context>,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -293,17 +449,36 @@ impl Default for Cache {
             next_id: 0xD0000000 | ((std::process::id() & 0xffff) << 12),
             age: 0,
             bytes: 0,
+            layout: HashMap::new(),
+            context: None,
         }
     }
 }
 impl Cache {
-    pub(super) fn retire(&self, context: Context) -> Vec<u8> {
+    pub(super) fn retire(&self, context: Context, next: &[Placement]) -> Vec<u8> {
         let mut output = Vec::new();
         if context.client == self.client {
             // Remove images before tmux applies text insert/delete/scroll
             // operations. WezTerm's recorded placement rows do not follow all
             // of those cell moves, leaving orphaned image strips otherwise.
-            let ids: HashSet<_> = self.placements.iter().map(|(id, _)| *id).collect();
+            let ids: HashSet<_> = self
+                .placements
+                .iter()
+                .filter_map(|(id, slot)| {
+                    let fixed = self.context == Some(context)
+                        && self.layout.get(slot).is_some_and(|old| {
+                            old.viewport
+                                && next.iter().any(|new| {
+                                    new.viewport
+                                        && (new.area() == old.area()
+                                            || (new.key == old.key
+                                                && new.source_rect.is_some()
+                                                && old.source_rect.is_some()))
+                                })
+                        });
+                    (!fixed).then_some(*id)
+                })
+                .collect();
             for id in ids {
                 delete(&mut output, id, None, false);
             }
@@ -394,6 +569,7 @@ impl Cache {
             self.placements.clear();
             self.bytes = 0;
             self.client = context.client;
+            self.layout.clear();
         }
         SHOWING.store(!media.is_empty(), Ordering::Relaxed);
         let mut output = Vec::new();
@@ -402,12 +578,15 @@ impl Cache {
                 delete(&mut output, id, Some(p), false);
             }
             self.placements.clear();
+            self.layout.clear();
+            self.context = Some(context);
             return (media.to_vec(), output);
         }
         self.age += 1;
         let mut painted = Vec::new();
         let mut next = HashSet::new();
         let mut display = Vec::new();
+        let mut layout = HashMap::new();
         for (index, p) in media.iter().enumerate() {
             if p.x.checked_add(p.cols).is_none_or(|x| x > context.width)
                 || p.y.checked_add(p.rows).is_none_or(|y| y > context.height)
@@ -419,16 +598,27 @@ impl Cache {
             }
             let asset = self.assets.get_mut(&p.key).unwrap();
             let meta = &asset.meta;
-            if p.top + p.rows > meta.rows || p.cols > meta.cols {
+            if let Some([x, y, width, height]) = p.source_rect {
+                if x.checked_add(width)
+                    .is_none_or(|right| right > asset.size[0])
+                    || y.checked_add(height)
+                        .is_none_or(|bottom| bottom > asset.size[1])
+                {
+                    continue;
+                }
+            } else if p.top + p.rows > meta.rows || p.cols > meta.cols {
                 continue;
             }
             asset.age = self.age;
             let id = asset.id;
             let slot = index as u32 + 1;
+            layout.insert(slot, p.clone());
             next.insert((id, slot));
             // Cursor positioning and graphics must be inside the SAME tmux
             // wrapper. A pane-local CUP outside it is not a client coordinate.
-            let pixel_rect = if asset.direct {
+            let pixel_rect = if let Some(source_rect) = p.source_rect {
+                source_rect
+            } else if asset.direct {
                 let top = u32::from(p.top) * asset.size[1] / u32::from(meta.rows);
                 [
                     0,
@@ -445,16 +635,20 @@ impl Cache {
                 ]
             };
             passthrough(&mut display, format!(
-                "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={slot},q=2,x=0,y={},w={},h={},c={},r={},C=1\x1b\\\x1b8",
+                "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={slot},q=2,x={},y={},w={},h={},c={},r={},C=1\x1b\\\x1b8",
                 context.y + p.y + 1, context.x + p.x + 1,
-                pixel_rect[1], pixel_rect[2], pixel_rect[3], p.cols, p.rows).as_bytes());
+                pixel_rect[0], pixel_rect[1], pixel_rect[2], pixel_rect[3], p.cols, p.rows).as_bytes());
             painted.push(p.clone());
         }
+        // Install the replacement before removing the previous placement.
+        // In particular, a slow upload must leave the old viewport visible.
+        output.extend_from_slice(&display);
         for &(id, p) in self.placements.difference(&next) {
             delete(&mut output, id, Some(p), false);
         }
-        output.extend_from_slice(&display);
         self.placements = next;
+        self.layout = layout;
+        self.context = Some(context);
         (painted, output)
     }
 

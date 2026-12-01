@@ -14,7 +14,7 @@ import tempfile
 HERE=Path(__file__).resolve().parent/'inline'
 CACHE=Path(os.environ.get('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'codex-inline'
 PATCH_FILES=('patch.py','frame_output.rs','inline_media.rs','inline_kitty.rs','inline_raster.rs',
-             'raster.Cargo.toml','render.py')
+             'raster.Cargo.toml','render.py','sidebar_pdf.rs','ropen.rs')
 
 
 def run(args, **kwargs):

@@ -16,7 +16,7 @@ def apply(root):
     if '.stack_size(if cfg!(debug_assertions)' not in (root/'../../arg0/src/lib.rs').read_text():
         change('../../arg0/src/lib.rs', '        .name("codex-main".to_string())\n        .stack_size(THREAD_STACK_SIZE_BYTES)', '        .name("codex-main".to_string())\n        // Unoptimized async TUI futures need extra stack while attaching to a\n        // saved task. Keep the release budget and worker stacks unchanged.\n        .stack_size(if cfg!(debug_assertions) {\n            THREAD_STACK_SIZE_BYTES * 4\n        } else {\n            THREAD_STACK_SIZE_BYTES\n        })')
     change('../../Cargo.toml','members = [','members = [\n    "inline-raster",')
-    change('../../Cargo.toml','[profile.dev-small]','[profile.dev-small.package.codex-inline-raster]\nopt-level = 3\n\n[profile.dev-small.package.image]\nopt-level = 3\n\n[profile.dev-small]')
+    change('../../Cargo.toml','[profile.dev-small]','[profile.dev-small.package.codex-inline-raster]\nopt-level = 3\n\n[profile.dev-small.package.image]\nopt-level = 3\n\n[profile.dev-small.package.zune-jpeg]\nopt-level = 3\n\n[profile.dev-small.package.zune-core]\nopt-level = 3\n\n[profile.dev-small]')
     change('../Cargo.toml','[dependencies]','[dependencies]\ncodex-inline-raster = { path = "../inline-raster" }')
     change('lib.rs','mod custom_terminal;','mod inline_raster;\nmod inline_media;\nmod custom_terminal;')
     change('lib.rs','mod custom_terminal;','mod frame_output;\nmod custom_terminal;')
@@ -131,6 +131,10 @@ def apply(root):
     fn raw_lines(&self)''')
     else:
         patch_legacy_view_image(change)
+    if (root/'sidebar_image.rs').exists():
+        patch_pdf(change)
+        (root/'sidebar_pdf.rs').write_text((Path(__file__).parent/'sidebar_pdf.rs').read_text())
+        (root/'app/ropen.rs').write_text((Path(__file__).parent/'ropen.rs').read_text())
     patch_terminal(root, change)
     for name,text in edits.items(): (root/name).write_text(text)
     (root/'frame_output.rs').write_text((Path(__file__).parent/'frame_output.rs').read_text())
@@ -141,6 +145,73 @@ def apply(root):
     (raster/'src').mkdir(parents=True,exist_ok=True)
     (raster/'Cargo.toml').write_text((Path(__file__).parent/'raster.Cargo.toml').read_text())
     (raster/'src/lib.rs').write_text((Path(__file__).parent/'inline_raster.rs').read_text())
+
+
+def patch_pdf(change):
+    change('app/sidebar_document.rs', 'mod open_error;', 'mod open_error;\ninclude!("ropen.rs");')
+    change('app.rs', 'mod sidebar_document;', 'mod sidebar_document;\npub(crate) use sidebar_document::RopenPress;')
+    change('tui/link_pointer.rs', '    pub(crate) shape: PointerShape,',
+           '    pub(crate) shape: PointerShape,\n    pub(crate) ropen_press: Option<crate::app::RopenPress>,')
+    change('app.rs', '        if !composer_paste && Box::pin(self.handle_sidebar_input',
+           '''        if self.handle_ropen_mouse(tui, app_server, &event) {
+            return Ok(AppRunControl::Continue);
+        }
+        if !composer_paste && Box::pin(self.handle_sidebar_input''')
+    change('app_event.rs', '    OpenSidebarDocument {', '    RopenFailed(String),\n    OpenSidebarDocument {')
+    change('app/event_dispatch.rs', '            AppEvent::OpenSidebarDocument { backend_id, source, link } => {',
+           '''            AppEvent::RopenFailed(message) => self.chat_widget.add_error_message(message),
+            AppEvent::OpenSidebarDocument { backend_id, source, link } => {''')
+    change('lib.rs', 'mod sidebar_image;', 'mod sidebar_image;\nmod sidebar_pdf;')
+    change('sidebar_image.rs', '    Text(String),',
+           '    Text(String),\n    Pdf(Box<crate::sidebar_pdf::SidebarPdf>),')
+    name='app/sidebar_document.rs'
+    change(name, '    Image(Box<SidebarImage>),',
+           '    Image(Box<SidebarImage>),\n    Pdf(Box<crate::sidebar_pdf::SidebarPdf>),')
+    change(name, '            Ok(DocumentContent::Image(image)) => State::Image(image),',
+           '            Ok(DocumentContent::Image(image)) => State::Image(image),\n            Ok(DocumentContent::Pdf(pdf)) => State::Pdf(pdf),')
+    change(name, '            State::Loading(started) => {', '''            State::Pdf(pdf) => pdf.paint(body, buf, frames),
+            State::Loading(started) => {''')
+    change(name, '''    pub(super) fn owns_interaction_key(&self, key: KeyEvent) -> bool {
+        matches!''', '''    pub(super) fn owns_interaction_key(&self, key: KeyEvent) -> bool {
+        if let State::Pdf(pdf) = &self.state && pdf.owns_arrow(key) { return true; }
+        matches!''')
+    change(name, '''    pub(super) fn allows_tab_shortcut(&self, key: KeyEvent) -> bool {
+        match''', '''    pub(super) fn allows_tab_shortcut(&self, key: KeyEvent) -> bool {
+        if let State::Pdf(pdf) = &self.state && pdf.owns_arrow(key) { return false; }
+        match''')
+    change(name, '''tokio::task::spawn_blocking(move || match SidebarImage::decode(&bytes) {
+                        Ok(image) => Ok(DocumentContent::Image(Box::new(image))),''',
+           '''tokio::task::spawn_blocking(move || match crate::sidebar_pdf::SidebarPdf::decode_image(&bytes) {
+                        Ok(image) => Ok(DocumentContent::Pdf(Box::new(image))),''')
+    change(name, '''            let result = async {
+                if (FileLink {''', '''            let result = async {
+                if crate::sidebar_pdf::supports_path(&path.inferred_native_path_string()) {
+                    let bytes = reader
+                        .read_preview_file(source, &original_path, &path)
+                        .await?;
+                    tokio::task::spawn_blocking(move || {
+                        crate::sidebar_pdf::SidebarPdf::decode(&bytes)
+                            .map(|pdf| DocumentContent::Pdf(Box::new(pdf)))
+                    }).await?
+                } else if (FileLink {''')
+    change(name, '                let escape = crate::key_hint::plain(KeyCode::Esc).is_press(*key);', '''                if let State::Pdf(pdf) = &mut doc.state
+                    && pdf.handle_key(*key)
+                {
+                    tui.frame_requester().schedule_frame();
+                    return true;
+                }
+                let escape = crate::key_hint::plain(KeyCode::Esc).is_press(*key);''')
+    change(name, '''                if let Some(Document {
+                    state: State::Ready { view, cells, .. },
+                    link,''', '''                if let Some(Document { state: State::Pdf(pdf), .. }) = pane.documents.get_mut(&id)
+                    && pdf.handle_mouse(mouse.kind, mouse.modifiers)
+                {
+                    tui.frame_requester().schedule_frame();
+                    return true;
+                }
+                if let Some(Document {
+                    state: State::Ready { view, cells, .. },
+                    link,''')
 
 
 def patch_legacy_view_image(change):

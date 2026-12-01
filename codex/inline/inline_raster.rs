@@ -216,6 +216,185 @@ fn prepare_image_in(
     Some(meta)
 }
 
+/// A bounded page/image viewport. Pan coordinates cover 0..=1000 of the overflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PdfViewSpec {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell: CellSize,
+    pub zoom: u16,
+    pub x: u16,
+    pub y: u16,
+}
+
+/// Cache the page once for terminals that can crop and scale a placed image.
+pub fn prepare_pdf_asset(source: &Path) -> Option<(Metadata, [u32; 2])> {
+    let (format, width, height) = image_info(source)?;
+    let stat = source.metadata().ok()?;
+    let key = format!(
+        "{:x}",
+        Sha256::digest(format!(
+            "pdf-asset-v1:{source:?}:{:?}:{}",
+            stat.modified().ok()?,
+            stat.len()
+        ))
+    )[..16]
+        .to_string();
+    let cache = cache_directory();
+    let folder = cache.join(&key);
+    let path = folder.join("image.jpg");
+    if let Some(meta) = Metadata::read(&cache, &key) {
+        let (width, height) = image::image_dimensions(&path).ok()?;
+        return Some((meta, [width, height]));
+    }
+    std::fs::create_dir_all(&folder).ok()?;
+    let mut jpeg = tempfile::NamedTempFile::new_in(&folder).ok()?;
+    let size = if format == "JPG" || format == "JPEG" {
+        let reader = ImageReader::open(source).ok()?.with_guessed_format().ok()?;
+        let mut decoder = reader.into_decoder().ok()?;
+        if width.max(height) <= 2200
+            && decoder.orientation().ok()? == image::metadata::Orientation::NoTransforms
+        {
+            std::io::copy(&mut std::fs::File::open(source).ok()?, &mut jpeg).ok()?;
+            Some([width, height])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let size = if let Some(size) = size {
+        size
+    } else {
+        let image = read_image(source)?;
+        let image = if width.max(height) > 2200 {
+            image::DynamicImage::ImageRgb8(image)
+                .resize(2200, 2200, image::imageops::FilterType::Triangle)
+                .into_rgb8()
+        } else {
+            image
+        };
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode_image(&image)
+            .ok()?;
+        [image.width(), image.height()]
+    };
+    jpeg.persist(path).ok()?;
+    let meta = Metadata {
+        key,
+        cols: 1,
+        rows: 1,
+        cell: [8, 16],
+    };
+    let mut json = tempfile::NamedTempFile::new_in(&folder).ok()?;
+    serde_json::to_writer(&mut json, &meta).ok()?;
+    json.persist(folder.join("media.json")).ok()?;
+    Some((meta, size))
+}
+
+pub fn image_info(path: &Path) -> Option<(String, u32, u32)> {
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let format = reader.format()?;
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    (width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_PIXELS).then(|| {
+        (
+            format.extensions_str()[0].to_ascii_uppercase(),
+            width,
+            height,
+        )
+    })
+}
+
+pub fn prepare_pdf_view(source: &Path, spec: PdfViewSpec) -> Option<Metadata> {
+    if !valid_cell(spec.cell)
+        || !(1..=240).contains(&spec.cols)
+        || !(1..=30).contains(&spec.rows)
+        || !(25..=400).contains(&spec.zoom)
+        || spec.x > 1000
+        || spec.y > 1000
+    {
+        return None;
+    }
+    let width = u32::from(spec.cols) * u32::from(spec.cell[0]);
+    let height = u32::from(spec.rows) * u32::from(spec.cell[1]);
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return None;
+    }
+    let stat = source.metadata().ok()?;
+    let key = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "pdf-viewport-v1:{source:?}:{:?}:{}:{spec:?}",
+                stat.modified().ok()?,
+                stat.len()
+            )
+            .as_bytes()
+        )
+    )[..16]
+        .to_string();
+    let cache = cache_directory();
+    if let Some(meta) = Metadata::read(&cache, &key) {
+        return Some(meta);
+    }
+    let image = read_image(source)?;
+    let scale = (f64::from(width) / f64::from(image.width()))
+        .min(f64::from(height) / f64::from(image.height()))
+        * f64::from(spec.zoom)
+        / 100.0;
+    // Crop before scaling: even at 400%, allocation stays bounded by the viewport.
+    let crop_width = (f64::from(width) / scale)
+        .ceil()
+        .max(1.0)
+        .min(f64::from(image.width())) as u32;
+    let crop_height = (f64::from(height) / scale)
+        .ceil()
+        .max(1.0)
+        .min(f64::from(image.height())) as u32;
+    let left = (u64::from(image.width() - crop_width) * u64::from(spec.x) / 1000) as u32;
+    let top = (u64::from(image.height() - crop_height) * u64::from(spec.y) / 1000) as u32;
+    let crop = image::imageops::crop_imm(&image, left, top, crop_width, crop_height).to_image();
+    let scaled_width = (f64::from(image.width()) * scale)
+        .round()
+        .max(1.0)
+        .min(f64::from(width)) as u32;
+    let scaled_height = (f64::from(image.height()) * scale)
+        .round()
+        .max(1.0)
+        .min(f64::from(height)) as u32;
+    let scaled = image::imageops::resize(
+        &crop,
+        scaled_width,
+        scaled_height,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut canvas = RgbImage::from_pixel(width, height, Rgb([255; 3]));
+    image::imageops::replace(
+        &mut canvas,
+        &scaled,
+        i64::from((width - scaled_width) / 2),
+        i64::from((height - scaled_height) / 2),
+    );
+    let directory = cache.join(&key);
+    std::fs::create_dir_all(&directory).ok()?;
+    let mut jpeg = tempfile::NamedTempFile::new_in(&directory).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+        .encode_image(&canvas)
+        .ok()?;
+    jpeg.persist(directory.join("image.jpg")).ok()?;
+    let meta = Metadata {
+        key,
+        cols: spec.cols,
+        rows: spec.rows,
+        cell: spec.cell,
+    };
+    let mut json = tempfile::NamedTempFile::new_in(&directory).ok()?;
+    serde_json::to_writer(&mut json, &meta).ok()?;
+    json.persist(directory.join("media.json")).ok()?;
+    Some(meta)
+}
+
 pub struct Raster {
     width: usize,
     height: usize,
