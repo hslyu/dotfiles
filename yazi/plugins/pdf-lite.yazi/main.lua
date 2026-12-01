@@ -20,6 +20,13 @@ function M:entry(job)
 		return ya.emit("plugin", { "zoom", tostring(step) })
 	end
 
+	if ya.pdf_zoom then
+		if ya.pdf_zoom(Url(file.url), step) then
+			ya.emit("peek", { force = true, only_if = file.url })
+		end
+		return
+	end
+
 	local level = self.zoom_url == file.url and self.zoom_level or fit_level
 	local next_level = ya.clamp(1, level + step, #zoom_levels)
 	if next_level ~= level then
@@ -30,10 +37,16 @@ end
 
 local function preview_cache(job)
 	local cache = ya.file_cache(job)
-	local scale = math.min(1440, math.max(1, rt.preview.max_width, rt.preview.max_height))
-	if cache then
-		return Url(cache .. string.format(".pdf-lite-%d-q%d.jpg", scale, rt.preview.image_quality)), scale
+	if not cache then
+		return
 	end
+	if ya.pdf_show then
+		local scale = math.min(1840, math.max(rt.preview.max_width, rt.preview.max_height))
+		return Url(cache .. string.format(".pdf-lite-%d-q90-p.jpg", scale)), scale, "quality=90,optimize=y,progressive=y"
+	end
+	local scale = math.min(1440, math.max(rt.preview.max_width, rt.preview.max_height))
+	local quality = rt.preview.image_quality
+	return Url(cache .. string.format(".pdf-lite-%d-q%d.jpg", scale, quality)), scale, "quality=" .. quality
 end
 
 local function publish_jpeg(cache, jpeg)
@@ -52,7 +65,7 @@ local function publish_jpeg(cache, jpeg)
 	return ok, err
 end
 
-local function render_page(job, cache, scale, crop)
+local function render_page(job, cache, scale, jpegopt, crop)
 	if fs.cha(cache) then
 		return true
 	end
@@ -66,7 +79,7 @@ local function render_page(job, cache, scale, crop)
 			"-l", job.skip + 1,
 			"-singlefile",
 			"-scale-to", scale,
-			"-jpeg", "-jpegopt", "quality=" .. rt.preview.image_quality,
+			"-jpeg", "-jpegopt", jpegopt,
 		})
 		:arg(crop or {})
 		:arg(tostring(job.file.path))
@@ -136,7 +149,7 @@ local function zoom_view(job, cache, zoom)
 		local left = math.floor((width - view_w) / 2)
 		local top = math.floor((height - view_h) / 2)
 		local crop = { "-x", left, "-y", top, "-W", view_w, "-H", view_h }
-		ok, render_err = render_page(job, view, scale, crop)
+		ok, render_err = render_page(job, view, scale, "quality=" .. rt.preview.image_quality, crop)
 	end
 	if ok and not render_err then
 		return view
@@ -145,15 +158,20 @@ local function zoom_view(job, cache, zoom)
 end
 
 function M:peek(job)
-	local cache, scale = preview_cache(job)
+	local cache, scale, jpegopt = preview_cache(job)
 	if not cache then
 		return
 	end
 
-	local ok, err, bound = render_page(job, cache, scale)
+	local ok, err, bound = render_page(job, cache, scale, jpegopt)
 	if bound and bound > 0 then
 		return ya.emit("peek", { bound - 1, only_if = job.file.url, upper_bound = true })
 	elseif not ok or err then
+		return ya.preview_widget(job, err)
+	end
+
+	if ya.pdf_show then
+		local _, err = ya.pdf_show(job.file.url, cache, job.skip, job.area)
 		return ya.preview_widget(job, err)
 	end
 
@@ -178,12 +196,12 @@ function M:seek(job)
 end
 
 function M:preload(job)
-	local cache, scale = preview_cache(job)
+	local cache, scale, jpegopt = preview_cache(job)
 	if not cache then
 		return true
 	end
 
-	return render_page(job, cache, scale)
+	return render_page(job, cache, scale, jpegopt)
 end
 
 return M

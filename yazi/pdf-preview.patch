@@ -1,0 +1,2380 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1deed69..550836d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5791,6 +5791,7 @@ dependencies = [
+  "tokio",
+  "tokio-stream",
+  "tracing",
++ "yazi-adapter",
+  "yazi-binding",
+  "yazi-boot",
+  "yazi-config",
+@@ -5825,6 +5826,7 @@ dependencies = [
+  "moxcms",
+  "palette",
+  "quantette",
++ "quick-xml",
+  "ratatui",
+  "strum 0.28.0",
+  "tokio",
+diff --git a/yazi-actor/Cargo.toml b/yazi-actor/Cargo.toml
+index eb57b52..c66ffe1 100644
+--- a/yazi-actor/Cargo.toml
++++ b/yazi-actor/Cargo.toml
+@@ -17,6 +17,7 @@ default      = [ "vendored-lua" ]
+ vendored-lua = [ "mlua/vendored" ]
+ 
+ [dependencies]
++yazi-adapter   = { path = "../yazi-adapter", version = "26.5.6" }
+ yazi-binding   = { path = "../yazi-binding", version = "26.5.6" }
+ yazi-boot      = { path = "../yazi-boot", version = "26.5.6" }
+ yazi-config    = { path = "../yazi-config", version = "26.5.6" }
+diff --git a/yazi-actor/src/app/quit.rs b/yazi-actor/src/app/quit.rs
+index c00d634..6808d18 100644
+--- a/yazi-actor/src/app/quit.rs
++++ b/yazi-actor/src/app/quit.rs
+@@ -15,6 +15,7 @@ impl Actor for Quit {
+ 	const NAME: &str = "quit";
+ 
+ 	fn act(cx: &mut Ctx, Self::Form { opt }: Self::Form) -> Result<Data> {
++		yazi_adapter::pdf::shutdown();
+ 		cx.tasks.shutdown();
+ 		cx.mgr.shutdown();
+ 
+diff --git a/yazi-adapter/Cargo.toml b/yazi-adapter/Cargo.toml
+index ed0c2bb..764b404 100644
+--- a/yazi-adapter/Cargo.toml
++++ b/yazi-adapter/Cargo.toml
+@@ -30,6 +30,7 @@ image       = { version = "0.25.10", default-features = false, features = [ "avi
+ moxcms      = "0.8.1"
+ palette     = { version = "0.7.6", default-features = false }
+ quantette   = { version = "0.5.1", default-features = false }
++quick-xml   = "0.39"
+ ratatui     = { workspace = true }
+ strum       = { workspace = true }
+ tokio       = { workspace = true }
+diff --git a/yazi-adapter/src/adapter.rs b/yazi-adapter/src/adapter.rs
+index f3fc75b..a2c1b33 100644
+--- a/yazi-adapter/src/adapter.rs
++++ b/yazi-adapter/src/adapter.rs
+@@ -4,7 +4,7 @@ use anyhow::Result;
+ use ratatui::layout::Rect;
+ use strum::{Display, IntoStaticStr};
+ use tracing::warn;
+-use yazi_emulator::{Emulator, TMUX};
++use yazi_emulator::{Brand, EMULATOR, Emulator, TMUX};
+ use yazi_shared::env_exists;
+ 
+ use crate::{Adapters, SHOWN, drivers};
+@@ -24,6 +24,10 @@ pub enum Adapter {
+ }
+ 
+ impl Adapter {
++	pub fn uses_wezterm(self) -> bool {
++		self == Self::Iip && EMULATOR.kind.left() == Some(Brand::WezTerm)
++	}
++
+ 	pub async fn image_show<P>(self, path: P, max: Rect) -> Result<Rect>
+ 	where
+ 		P: Into<PathBuf>,
+@@ -33,6 +37,7 @@ impl Adapter {
+ 		}
+ 
+ 		let path = path.into();
++		crate::pdf::hide();
+ 		match self {
+ 			Self::Kgp => drivers::Kgp::image_show(path, max).await,
+ 			Self::KgpOld => drivers::KgpOld::image_show(path, max).await,
+@@ -44,6 +49,11 @@ impl Adapter {
+ 	}
+ 
+ 	pub fn image_hide(self) -> Result<()> {
++		crate::pdf::hide();
++		self.hide_raster()
++	}
++
++	pub(crate) fn hide_raster(self) -> Result<()> {
+ 		if let Some(area) = SHOWN.replace(None) { self.image_erase(area) } else { Ok(()) }
+ 	}
+ 
+@@ -59,12 +69,18 @@ impl Adapter {
+ 	}
+ 
+ 	#[inline]
+-	pub fn shown_load(self) -> Option<Rect> { SHOWN.get() }
++	pub fn shown_load(self) -> Option<Rect> {
++		SHOWN.get()
++	}
+ 
+ 	#[inline]
+-	pub(super) fn shown_store(area: Rect) { SHOWN.set(Some(area)); }
++	pub(super) fn shown_store(area: Rect) {
++		SHOWN.set(Some(area));
++	}
+ 
+-	pub(super) fn start(self) { drivers::Ueberzug::start(self); }
++	pub(super) fn start(self) {
++		drivers::Ueberzug::start(self);
++	}
+ 
+ 	#[inline]
+ 	pub(super) fn needs_ueberzug(self) -> bool {
+diff --git a/yazi-adapter/src/drivers/iip.rs b/yazi-adapter/src/drivers/iip.rs
+index 8bcd306..82eb275 100644
+--- a/yazi-adapter/src/drivers/iip.rs
++++ b/yazi-adapter/src/drivers/iip.rs
+@@ -1,9 +1,15 @@
+ use std::{fmt::Write, io::Write as ioWrite, path::PathBuf};
+ 
+ use anyhow::Result;
+-use base64::{Engine, engine::{Config, general_purpose::STANDARD}};
++use base64::{
++	Engine,
++	engine::{Config, general_purpose::STANDARD},
++};
+ use crossterm::{cursor::MoveTo, queue};
+-use image::{DynamicImage, ExtendedColorType, ImageEncoder, codecs::{jpeg::JpegEncoder, png::PngEncoder}};
++use image::{
++	DynamicImage, ExtendedColorType, ImageEncoder,
++	codecs::{jpeg::JpegEncoder, png::PngEncoder},
++};
+ use ratatui::layout::Rect;
+ use yazi_config::YAZI;
+ use yazi_emulator::{CLOSE, Emulator, START};
+@@ -17,24 +23,58 @@ impl Iip {
+ 		let img = Image::downscale(path, max).await?;
+ 		let area = Image::pixel_area((img.width(), img.height()), max);
+ 		let b = Self::encode(img).await?;
++		Self::show(max, area, &b)
++	}
++
++	pub(crate) fn show_jpeg(jpeg: &[u8], max: Rect, w: u32, h: u32) -> Result<Rect> {
++		let area = Image::pixel_area((w, h), max);
++		let b = Self::packet(jpeg, w, h, false)?;
++		Self::show(max, area, &b)
++	}
++
++	fn show(max: Rect, area: Rect, b: &[u8]) -> Result<Rect> {
++		let previous = Adapter::Iip
++			.shown_load()
++			.filter(|old| Adapter::Iip.uses_wezterm() && old.x == area.x && old.y == area.y);
++		if previous.is_none() {
++			Adapter::Iip.hide_raster()?;
++		}
+ 
+-		Adapter::Iip.image_hide()?;
+-		Adapter::shown_store(area);
+ 		Emulator::move_lock((max.x, max.y), |w| {
+-			w.write_all(&b)?;
++			Adapter::shown_store(area);
++			w.write_all(b)?;
++			// WezTerm replaces the image cells covered by the new inline image.
++			// Remove only the exposed strips, after the new image has arrived.
++			if let Some(old) = previous {
++				let right = Rect::new(
++					area.right(),
++					old.y,
++					old.right().saturating_sub(area.right()),
++					old.height.min(area.height),
++				);
++				let bottom =
++					Rect::new(old.x, area.bottom(), old.width, old.bottom().saturating_sub(area.bottom()));
++				Self::erase_rect(w, right)?;
++				Self::erase_rect(w, bottom)?;
++			}
+ 			Ok(area)
+ 		})
+ 	}
+ 
+ 	pub(crate) fn image_erase(area: Rect) -> Result<()> {
++		Emulator::move_lock((0, 0), |w| Self::erase_rect(w, area))
++	}
++
++	fn erase_rect(w: &mut impl ioWrite, area: Rect) -> Result<()> {
++		if area.is_empty() {
++			return Ok(());
++		}
+ 		let s = " ".repeat(area.width as usize);
+-		Emulator::move_lock((0, 0), |w| {
+-			for y in area.top()..area.bottom() {
+-				queue!(w, MoveTo(area.x, y))?;
+-				write!(w, "{s}")?;
+-			}
+-			Ok(())
+-		})
++		for y in area.top()..area.bottom() {
++			queue!(w, MoveTo(area.x, y))?;
++			write!(w, "{s}")?;
++		}
++		Ok(())
+ 	}
+ 
+ 	async fn encode(img: DynamicImage) -> Result<Vec<u8>> {
+@@ -48,20 +88,24 @@ impl Iip {
+ 				JpegEncoder::new_with_quality(&mut b, YAZI.preview.image_quality).encode_image(&img)?;
+ 			};
+ 
+-			let mut buf = String::with_capacity(
+-				200 + base64::encoded_len(b.len(), STANDARD.config().encode_padding()).unwrap_or(0),
+-			);
+-
+-			write!(
+-				buf,
+-				"{START}]1337;File=inline=1;size={};width={w}px;height={h}px;doNotMoveCursor=1:",
+-				b.len(),
+-			)?;
+-			STANDARD.encode_string(b, &mut buf);
+-			write!(buf, "\x07{CLOSE}")?;
+-
+-			Ok(buf.into_bytes())
++			Self::packet(&b, w, h, true)
+ 		})
+ 		.await?
+ 	}
++
++	fn packet(b: &[u8], w: u32, h: u32, preserve_aspect: bool) -> Result<Vec<u8>> {
++		let mut buf = String::with_capacity(
++			200 + base64::encoded_len(b.len(), STANDARD.config().encode_padding()).unwrap_or(0),
++		);
++		write!(
++			buf,
++			"{START}]1337;File=inline=1;size={};width={w}px;height={h}px;preserveAspectRatio={};doNotMoveCursor=1:",
++			b.len(),
++			u8::from(preserve_aspect),
++		)?;
++		STANDARD.encode_string(b, &mut buf);
++		write!(buf, "\x07{CLOSE}")?;
++
++		Ok(buf.into_bytes())
++	}
+ }
+diff --git a/yazi-adapter/src/lib.rs b/yazi-adapter/src/lib.rs
+index 0108081..6f3c352 100644
+--- a/yazi-adapter/src/lib.rs
++++ b/yazi-adapter/src/lib.rs
+@@ -1,4 +1,5 @@
+ yazi_macro::mod_pub!(drivers);
++pub mod pdf;
+ 
+ yazi_macro::mod_flat!(adapter adapters icc image info);
+ 
+diff --git a/yazi-adapter/src/pdf.rs b/yazi-adapter/src/pdf.rs
+new file mode 100644
+index 0000000..0b5ef0b
+--- /dev/null
++++ b/yazi-adapter/src/pdf.rs
+@@ -0,0 +1,988 @@
++mod detail;
++mod kitty;
++mod selection;
++mod text;
++
++use std::{
++	collections::VecDeque,
++	io::Cursor,
++	path::{Path, PathBuf},
++	sync::{
++		Arc, LazyLock, Mutex,
++		atomic::{AtomicBool, Ordering},
++	},
++	time::{Duration, Instant},
++};
++
++use anyhow::{Result, ensure};
++use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
++use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
++use ratatui::layout::{Position, Rect};
++use tokio::{
++	io::AsyncReadExt,
++	task::{Id, JoinHandle},
++};
++use yazi_config::YAZI;
++use yazi_emulator::Dimension;
++
++use self::{
++	detail::{DETAIL_MAX_SIDE, Plan, RASTER_LIMIT, Rendered, Surface},
++	kitty::{Canvas, Context},
++	selection::Highlight,
++	text::{Bounds, Text},
++};
++use crate::{ADAPTOR, drivers::Iip};
++
++const LEVELS: [u16; 9] = [50, 67, 80, 100, 125, 150, 200, 250, 300];
++const FIT: usize = 3;
++const DETAIL_IDLE: Duration = Duration::from_millis(45);
++const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(90);
++const WHEEL_REVERSAL_WINDOW: Duration = Duration::from_millis(120);
++
++static FOCUSED: AtomicBool = AtomicBool::new(true);
++static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::new()));
++static TEXT_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
++
++struct Page {
++	key: PathBuf,
++	pdf: PathBuf,
++	index: usize,
++	size: [u32; 2],
++	jpeg: Arc<Vec<u8>>,
++	text: Mutex<Option<Text>>,
++	views: Mutex<VecDeque<Raster>>,
++	fitted: tokio::sync::Mutex<Option<([u32; 2], Arc<Fitted>)>>,
++}
++
++struct Fitted {
++	size: [u32; 2],
++	encoded: Arc<Vec<u8>>,
++}
++
++struct Raster {
++	crop: [u32; 4],
++	pixels: [u32; 2],
++	jpeg: Arc<Vec<u8>>,
++}
++
++impl Page {
++	async fn load(key: PathBuf, pdf: PathBuf, index: usize, preview: u64) -> Result<Arc<Self>> {
++		if let Some(p) = STATE.lock().unwrap().cached(&key) {
++			return Ok(p);
++		}
++
++		let mut jpeg = Vec::new();
++		tokio::fs::File::open(&key).await?.take(RASTER_LIMIT + 1).read_to_end(&mut jpeg).await?;
++		ensure!(
++			jpeg.len() as u64 <= RASTER_LIMIT && jpeg.ends_with(b"\xff\xd9"),
++			"Invalid PDF preview JPEG"
++		);
++		let (w, h) =
++			ImageReader::with_format(Cursor::new(&jpeg), ImageFormat::Jpeg).into_dimensions()?;
++		ensure!(u64::from(w) * u64::from(h) <= 8 * 1024 * 1024, "PDF preview is too large");
++		let page = Arc::new(Self {
++			key,
++			pdf: pdf.clone(),
++			index,
++			size: [w, h],
++			jpeg: Arc::new(jpeg),
++			text: Mutex::new(None),
++			views: Mutex::new(VecDeque::new()),
++			fitted: tokio::sync::Mutex::new(None),
++		});
++		{
++			let mut state = STATE.lock().unwrap();
++			if state.preview != preview {
++				return Ok(page);
++			}
++			if let Some(p) = state.cached(&page.key) {
++				return Ok(p);
++			}
++			state.page = Some(Arc::clone(&page));
++		}
++
++		let page_ref = Arc::downgrade(&page);
++		tokio::spawn(async move {
++			let Ok(_permit) = TEXT_WORKERS.acquire().await else { return };
++			if page_ref.strong_count() > 0
++				&& let Ok(text) = Text::read(&pdf, index).await
++				&& let Some(page) = page_ref.upgrade()
++			{
++				*page.text.lock().unwrap() = Some(text);
++			}
++		});
++		Ok(page)
++	}
++
++	async fn fitted(&self, plan: Plan) -> Arc<Fitted> {
++		let size = plan.size();
++		let mut cached = self.fitted.lock().await;
++		if let Some((requested, raster)) = &*cached
++			&& *requested == size
++		{
++			return Arc::clone(raster);
++		}
++
++		let raster =
++			if let Ok(Rendered { encoded, size, .. }) = plan.render(&self.pdf, self.index, false).await {
++				Fitted { size, encoded: Arc::new(encoded) }
++			} else {
++				Fitted { size: self.size, encoded: Arc::clone(&self.jpeg) }
++			};
++		let raster = Arc::new(raster);
++		*cached = Some((size, Arc::clone(&raster)));
++		raster
++	}
++
++	async fn view_jpeg(&self, geo: Geometry) -> Result<Arc<Vec<u8>>> {
++		let [x, y, w, h] = geo.crop;
++		if [w, h] == self.size && geo.pixels[0] >= w && geo.pixels[1] >= h {
++			return Ok(Arc::clone(&self.jpeg));
++		}
++		if let Some(raster) = self
++			.views
++			.lock()
++			.unwrap()
++			.iter()
++			.find(|raster| raster.crop == geo.crop && raster.pixels == geo.pixels)
++		{
++			return Ok(Arc::clone(&raster.jpeg));
++		}
++
++		let original = Arc::clone(&self.jpeg);
++		let jpeg = tokio::task::spawn_blocking(move || -> Result<_> {
++			let raster = image::load_from_memory_with_format(&original, image::ImageFormat::Jpeg)?;
++			let cropped = raster.crop_imm(x, y, w, h);
++			let bounded = if geo.pixels[0] < w || geo.pixels[1] < h {
++				cropped.resize(geo.pixels[0], geo.pixels[1], FilterType::Triangle)
++			} else {
++				cropped
++			};
++			let mut bytes = Vec::new();
++			JpegEncoder::new_with_quality(&mut bytes, YAZI.preview.image_quality)
++				.encode_image(&bounded)?;
++			Ok(Arc::new(bytes))
++		})
++		.await??;
++		let mut views = self.views.lock().unwrap();
++		views.push_back(Raster { crop: geo.crop, pixels: geo.pixels, jpeg: Arc::clone(&jpeg) });
++		if views.len() > 3 {
++			views.pop_front();
++		}
++		Ok(jpeg)
++	}
++}
++
++#[derive(Clone, Copy)]
++struct Viewport {
++	bounds: Rect,
++	cell: Option<(f64, f64)>,
++}
++
++impl Viewport {
++	fn new(bounds: Rect, kitty: Option<Context>) -> Self {
++		let cell = kitty
++			.and_then(|ctx| ctx.cell)
++			.map(|(w, h)| (f64::from(w), f64::from(h)))
++			.or_else(Dimension::cell_size)
++			.filter(|&(w, h)| w > 0.0 && h > 0.0);
++		Self { bounds, cell }
++	}
++
++	fn pixels(self) -> (u32, u32) {
++		self.cell.map_or_else(
++			|| (u32::from(YAZI.preview.max_width), u32::from(YAZI.preview.max_height)),
++			|(w, h)| {
++				((f64::from(self.bounds.width) * w) as u32, (f64::from(self.bounds.height) * h) as u32)
++			},
++		)
++	}
++
++	fn image_area(self, [w, h]: [u32; 2]) -> Rect {
++		let mut area = self.bounds;
++		if let Some((cw, ch)) = self.cell {
++			area.width = (f64::from(w) / cw).ceil() as u16;
++			area.height = (f64::from(h) / ch).ceil() as u16;
++			area.width = area.width.clamp(1, self.bounds.width);
++			area.height = area.height.clamp(1, self.bounds.height);
++		}
++		area
++	}
++}
++
++#[derive(Clone, Copy)]
++struct Geometry {
++	viewport: Viewport,
++	area: Rect,
++	pixels: [u32; 2],
++	source: [u32; 2],
++	crop: [u32; 4],
++	zoom: u16,
++}
++
++impl Geometry {
++	fn new(viewport: Viewport, source: [u32; 2], zoom: u16, position: f64) -> Option<Self> {
++		let [w, h] = source;
++		let (mw, mh) = viewport.pixels();
++		if viewport.bounds.is_empty() || w == 0 || h == 0 || mw == 0 || mh == 0 {
++			return None;
++		}
++		// The PDF's placement can fill the pane independently of the raster resolution.
++		let scale = 1.0_f64.min(f64::from(mw) / f64::from(w)).min(f64::from(mh) / f64::from(h))
++			* f64::from(zoom)
++			/ 100.0;
++		let axis = |source: u32, limit: u32| {
++			let needed = (f64::from(source) * scale).round().max(1.0);
++			if needed <= f64::from(limit) {
++				(needed as u32, source)
++			} else {
++				(limit, (f64::from(limit) / scale).round().clamp(1.0, f64::from(source)) as u32)
++			}
++		};
++		let (width, crop_w) = axis(w, mw);
++		let (height, crop_h) = axis(h, mh);
++		let pixels = [width, height];
++		Some(
++			Self {
++				viewport,
++				area: viewport.image_area(pixels),
++				pixels,
++				source,
++				crop: [(w - crop_w) / 2, 0, crop_w, crop_h],
++				zoom,
++			}
++			.at(position),
++		)
++	}
++
++	fn at(mut self, position: f64) -> Self {
++		self.crop[1] = (f64::from(self.source[1] - self.crop[3]) * position).round() as u32;
++		self
++	}
++
++	fn screen_pixels(self) -> [u32; 2] {
++		self.viewport.cell.map_or(self.pixels, |(w, h)| {
++			[
++				(f64::from(self.area.width) * w).round() as u32,
++				(f64::from(self.area.height) * h).round() as u32,
++			]
++		})
++	}
++
++	fn fitted_crop(self, size: [u32; 2]) -> [u32; 4] {
++		let map = |pos: u32, axis: usize| {
++			(f64::from(pos) * f64::from(size[axis]) / f64::from(self.source[axis])).round() as u32
++		};
++		let [x, y, w, h] = self.crop;
++		let l = map(x, 0).min(size[0] - 1);
++		let t = map(y, 1).min(size[1] - 1);
++		[l, t, (map(x + w, 0) - l).max(1), (map(y + h, 1) - t).max(1)]
++	}
++
++	fn scrolled(mut self, direction: i64, rows: u16) -> Option<(Self, f64)> {
++		let limit = self.source[1] - self.crop[3];
++		if limit == 0 {
++			return None;
++		}
++		let step = (f64::from(rows) * f64::from(self.crop[3]) / f64::from(self.area.height))
++			.round()
++			.max(1.0) as i64;
++		let next = (i64::from(self.crop[1]) + direction * step).clamp(0, i64::from(limit)) as u32;
++		if next == self.crop[1] {
++			return None;
++		}
++		self.crop[1] = next;
++		Some((self, f64::from(next) / f64::from(limit)))
++	}
++
++	fn position(self, col: u16, row: u16) -> (f64, f64) {
++		let normalize = |p, origin, extent, offset, length, total| {
++			(f64::from(offset)
++				+ ((f64::from(p) - f64::from(origin) + 0.5) / f64::from(extent)).clamp(0.0, 1.0)
++					* f64::from(length))
++				/ f64::from(total)
++		};
++		let [x, y, w, h] = self.crop;
++		(
++			normalize(col, self.area.x, self.area.width, x, w, self.source[0]),
++			normalize(row, self.area.y, self.area.height, y, h, self.source[1]),
++		)
++	}
++
++	fn cells(self, bounds: Bounds) -> Rect {
++		let project = |p: f64, source, offset, length, extent| {
++			((p * f64::from(source) - f64::from(offset)) / f64::from(length)).clamp(0., 1.)
++				* f64::from(extent)
++		};
++		let [x, y, w, h] = self.crop;
++		let left = project(bounds.left, self.source[0], x, w, self.area.width).floor() as u16;
++		let right = project(bounds.right, self.source[0], x, w, self.area.width).ceil() as u16;
++		let top = project(bounds.top, self.source[1], y, h, self.area.height).floor() as u16;
++		let bottom = project(bounds.bottom, self.source[1], y, h, self.area.height).ceil() as u16;
++		Rect::new(left, top, right - left, bottom - top)
++	}
++}
++
++struct Drag {
++	anchor: (f64, f64),
++	start: Option<usize>,
++	last_cell: Option<(u16, u16)>,
++}
++
++struct View {
++	page: Arc<Page>,
++	geometry: Geometry,
++	kitty: Option<KittyView>,
++	drag: Option<Drag>,
++	highlight: Highlight,
++}
++
++#[derive(Clone)]
++struct KittyView {
++	ctx: Context,
++	fitted: Arc<Fitted>,
++}
++
++struct Resident {
++	client: u64,
++	key: PathBuf,
++	size: [u32; 2],
++}
++
++struct Detail {
++	plan: Plan,
++	size: [u32; 2],
++	surface: Option<Surface>,
++}
++
++struct DetailRequest {
++	plan: Plan,
++	task: JoinHandle<()>,
++}
++
++struct WheelScroll {
++	direction: i64,
++	last: Instant,
++	reversing: bool,
++}
++
++struct State {
++	preview: u64,
++	page: Option<Arc<Page>>,
++	resident: Option<Resident>,
++	detail: Option<Detail>,
++	base_canvas: Option<Canvas>,
++	detail_canvas: Option<Canvas>,
++	detail_request: Option<DetailRequest>,
++	image_id: u32,
++	view: Option<View>,
++	drag_scroll: Option<JoinHandle<()>>,
++	wheel_scroll: Option<WheelScroll>,
++	zoom: Option<(PathBuf, usize)>,
++	pan: Option<(PathBuf, f64)>,
++	focus_refresh: bool,
++}
++
++impl State {
++	fn new() -> Self {
++		let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
++		Self {
++			preview: 0,
++			page: None,
++			resident: None,
++			detail: None,
++			base_canvas: None,
++			detail_canvas: None,
++			detail_request: None,
++			image_id: 0x4000_0000
++				| ((t.subsec_nanos() ^ std::process::id().rotate_left(14)) & 0x2fff_fffe),
++			view: None,
++			drag_scroll: None,
++			wheel_scroll: None,
++			zoom: None,
++			pan: None,
++			focus_refresh: false,
++		}
++	}
++
++	fn cached(&self, key: &Path) -> Option<Arc<Page>> {
++		self.page.as_ref().filter(|page| page.key == key).cloned()
++	}
++
++	fn is_current(&self, page: &Arc<Page>) -> bool {
++		self.page.as_ref().is_some_and(|current| Arc::ptr_eq(current, page))
++	}
++
++	fn scale(&self, pdf: &Path) -> u16 {
++		self.zoom.as_ref().filter(|(p, _)| *p == pdf).map_or(100, |(_, l)| LEVELS[*l])
++	}
++
++	fn geometry(&mut self, viewport: Viewport, page: &Page) -> Option<(Geometry, f64)> {
++		if self.pan.as_ref().is_some_and(|(key, _)| *key != page.key) {
++			self.pan = None;
++		}
++		let position = self.pan.as_ref().map_or(0.5, |(_, position)| *position);
++		Some((Geometry::new(viewport, page.size, self.scale(&page.pdf), position)?, position))
++	}
++
++	fn visible_geometry(&mut self, viewport: Viewport, page: &Arc<Page>) -> Option<(Geometry, f64)> {
++		if !FOCUSED.load(Ordering::Relaxed) {
++			self.focus_refresh = true;
++			return None;
++		}
++		self.is_current(page).then(|| self.geometry(viewport, page)).flatten()
++	}
++
++	fn clear_view(&mut self) {
++		self.cancel_drag_scroll();
++		self.wheel_scroll = None;
++		if let Some(mut view) = self.view.take() {
++			view.clear_highlight();
++		}
++	}
++
++	fn set_view(&mut self, page: Arc<Page>, geo: Geometry, kitty: Option<KittyView>) {
++		if let Some(view) = &mut self.view
++			&& Arc::ptr_eq(&view.page, &page)
++		{
++			if view.drag.is_none() || view.geometry.area != geo.area || kitty.is_none() {
++				view.clear_highlight();
++			}
++			view.geometry = geo;
++			view.kitty = kitty;
++			if let Some(cell) = view.drag.as_ref().and_then(|drag| drag.last_cell) {
++				view.select(cell, false);
++			}
++		} else {
++			self.clear_view();
++			self.view = Some(View::new(page, geo, kitty));
++		}
++	}
++
++	fn cancel_drag_scroll(&mut self) {
++		if let Some(task) = self.drag_scroll.take() {
++			task.abort();
++		}
++	}
++
++	fn accept_wheel(&mut self, direction: i64) -> bool {
++		let now = Instant::now();
++		if let Some(scroll) = &mut self.wheel_scroll
++			&& direction != scroll.direction
++			&& now.duration_since(scroll.last) < WHEEL_REVERSAL_WINDOW
++			&& !scroll.reversing
++		{
++			// An isolated reversal inside a scroll gesture would move the page back a full step.
++			scroll.reversing = true;
++			return false;
++		}
++		self.wheel_scroll = Some(WheelScroll { direction, last: now, reversing: false });
++		true
++	}
++
++	fn sync_drag_scroll(&mut self) {
++		if self.view.as_ref().and_then(View::drag_direction).is_none() {
++			self.cancel_drag_scroll();
++		} else if self.drag_scroll.is_none() {
++			self.drag_scroll = Some(tokio::spawn(async {
++				let id = tokio::task::id();
++				loop {
++					tokio::time::sleep(DRAG_SCROLL_INTERVAL).await;
++					let mut state = STATE.lock().unwrap();
++					if !state.drag_scroll.as_ref().is_some_and(|task| task.id() == id) {
++						return;
++					}
++					if state
++						.view
++						.as_ref()
++						.and_then(View::drag_direction)
++						.is_none_or(|direction| !state.pan_by(direction, 1).unwrap_or(false))
++					{
++						state.drag_scroll = None;
++						return;
++					}
++				}
++			}));
++		}
++	}
++
++	fn discard_detail(&mut self, out: &mut String) {
++		if self.detail.take().is_some() {
++			kitty::delete(out, self.image_id + 1, false);
++		}
++	}
++
++	fn hide(&mut self, keep_base: bool) -> std::io::Result<()> {
++		self.preview += 1;
++		self.clear_view();
++		self.hide_graphics(keep_base)
++	}
++
++	fn hide_graphics(&mut self, keep_base: bool) -> std::io::Result<()> {
++		self.cancel_render();
++		let mut out = String::new();
++		self.discard_detail(&mut out);
++		if self.resident.is_some() {
++			kitty::delete(&mut out, self.image_id, false);
++			if !keep_base {
++				self.resident = None;
++			}
++		}
++		kitty::flush(&out)
++	}
++
++	fn cancel_render(&mut self) {
++		if let Some(request) = self.detail_request.take() {
++			request.task.abort();
++		}
++	}
++
++	fn draw_kitty(
++		&mut self,
++		kitty_view: KittyView,
++		page: Arc<Page>,
++		geo: Geometry,
++		position: f64,
++	) -> Result<()> {
++		let ctx = kitty_view.ctx;
++		let fitted = &kitty_view.fitted;
++		let plan = Plan::new(geo, position);
++		let mut out = String::new();
++		let same_page = self
++			.resident
++			.as_ref()
++			.is_some_and(|r| r.client == ctx.client && r.key == page.key && r.size == fitted.size);
++		let detail_crop = match (same_page, plan, &self.detail) {
++			(true, Some(_), Some(detail)) => detail.plan.crop(geo, detail.size),
++			_ => None,
++		};
++		if detail_crop.is_none() {
++			self.discard_detail(&mut out);
++		}
++		if !same_page
++			|| self
++				.detail_request
++				.as_ref()
++				.is_some_and(|req| !plan.is_some_and(|plan| plan.same_sampling(req.plan)))
++		{
++			self.cancel_render();
++		}
++
++		let (id, crop) = detail_crop
++			.map_or((self.image_id, geo.fitted_crop(fitted.size)), |crop| (self.image_id + 1, crop));
++		if self.view.as_ref().is_some_and(|view| view.geometry.zoom != geo.zoom) {
++			kitty::delete(&mut out, id, false);
++		}
++		ctx.place(&mut out, id, geo.area, crop);
++		let result = if same_page {
++			kitty::flush(&out).map_err(Into::into)
++		} else {
++			Canvas::publish(
++				&mut self.base_canvas,
++				ctx,
++				self.image_id,
++				&fitted.encoded,
++				fitted.size,
++				fitted.size,
++				&out,
++			)
++		};
++		if let Err(err) = result {
++			self.clear_view();
++			self.cancel_render();
++			self.detail = None;
++			self.resident = None;
++			self.base_canvas = None;
++			self.detail_canvas = None;
++			let mut cleanup = String::new();
++			kitty::delete(&mut cleanup, self.image_id, true);
++			kitty::delete(&mut cleanup, self.image_id + 1, true);
++			_ = kitty::flush(&cleanup);
++			return Err(err);
++		}
++		if !same_page {
++			self.resident =
++				Some(Resident { client: ctx.client, key: page.key.clone(), size: fitted.size });
++		}
++		if let Some(plan) = plan {
++			self.request_detail(plan, &page);
++		}
++		self.set_view(page, geo, Some(kitty_view));
++		Ok(())
++	}
++
++	fn request_detail(&mut self, plan: Plan, page: &Page) {
++		if self.detail_request.is_some()
++			|| self.detail.as_ref().is_some_and(|detail| !plan.improves(detail.plan))
++		{
++			return;
++		}
++		let (pdf, index) = (page.pdf.clone(), page.index);
++		let task = tokio::spawn(async move {
++			tokio::time::sleep(DETAIL_IDLE).await;
++			let raster = plan.render(&pdf, index, true).await;
++			STATE.lock().unwrap().finish_detail(tokio::task::id(), raster);
++		});
++		self.detail_request = Some(DetailRequest { plan, task });
++	}
++
++	fn finish_detail(&mut self, task_id: Id, raster: Result<Rendered>) {
++		let Some(request) = &self.detail_request else { return };
++		if request.task.id() != task_id {
++			return;
++		}
++		let mut plan = request.plan;
++		self.detail_request = None;
++		let Some(view) = &self.view else { return };
++		let geo = view.geometry;
++		if !FOCUSED.load(Ordering::Relaxed)
++			|| !self.is_current(&view.page)
++			|| geo.zoom != self.scale(&view.page.pdf)
++		{
++			return;
++		}
++		let Some(KittyView { ctx, fitted }) = &view.kitty else { return };
++		let Ok(Rendered { mut encoded, mut size, surface }) = raster else { return };
++		let position = self.pan.as_ref().map_or(0.5, |(_, position)| *position);
++		if let Some(next) = Plan::new(geo, position)
++			&& next != plan
++			&& let Some(surface) = &surface
++			&& let Ok(cached) = surface.strip(next, 0, next.size()[1])
++		{
++			plan = next;
++			size = next.size();
++			encoded = cached;
++		}
++		let Some(crop) = plan.crop(geo, size) else { return };
++
++		let id = self.image_id + 1;
++		let mut out = String::new();
++		if self.detail.is_none() {
++			kitty::delete(&mut out, self.image_id, false);
++		}
++		ctx.place(&mut out, id, geo.area, crop);
++		if Canvas::publish(
++			&mut self.detail_canvas,
++			*ctx,
++			id,
++			&encoded,
++			size,
++			Self::detail_capacity(geo, size),
++			&out,
++		)
++		.is_ok()
++		{
++			self.detail = Some(Detail { plan, size, surface });
++		} else {
++			self.detail = None;
++			self.detail_canvas = None;
++			let mut cleanup = String::new();
++			kitty::delete(&mut cleanup, id, true);
++			ctx.place(&mut cleanup, self.image_id, geo.area, geo.fitted_crop(fitted.size));
++			_ = kitty::flush(&cleanup);
++		}
++	}
++
++	fn detail_capacity(geo: Geometry, size: [u32; 2]) -> [u32; 2] {
++		let (w, h) = geo.viewport.pixels();
++		[w.min(DETAIL_MAX_SIDE).max(size[0]), h.min(DETAIL_MAX_SIDE).max(size[1])]
++	}
++
++	fn scroll_detail(
++		&mut self,
++		kitty_view: &KittyView,
++		page: &Arc<Page>,
++		geo: Geometry,
++		position: f64,
++	) -> Result<bool> {
++		let Some(detail) = &self.detail else { return Ok(false) };
++		if detail.plan.crop(geo, detail.size).is_some() {
++			return Ok(false);
++		}
++		let Some(surface) = &detail.surface else { return Ok(false) };
++		let Some(plan) = Plan::new(geo, position).filter(|plan| surface.contains(*plan)) else {
++			return Ok(false);
++		};
++		let size = plan.size();
++		let Some(crop) = plan.crop(geo, size) else { return Ok(false) };
++		let id = self.image_id + 1;
++		let ctx = kitty_view.ctx;
++		let mut out = String::new();
++		ctx.place(&mut out, id, geo.area, crop);
++		let top = plan.top().max(detail.plan.top());
++		let bottom = (plan.top() + size[1]).min(detail.plan.top() + detail.size[1]);
++		let shared_rows = bottom.saturating_sub(top);
++		let dst = top - plan.top();
++		let rows = size[1] - shared_rows;
++		let mut patched = false;
++		if shared_rows > 0
++			&& rows > 0
++			&& (dst == 0 || dst == rows)
++			&& let Some(canvas) = &self.detail_canvas
++			&& let Ok(strip) = surface.strip(plan, if dst == 0 { shared_rows } else { 0 }, rows)
++		{
++			let incoming = if dst == 0 { shared_rows } else { 0 };
++			patched = canvas.scroll(
++				ctx,
++				id,
++				size,
++				[top - detail.plan.top(), dst, shared_rows],
++				(incoming, &strip),
++				&out,
++			)?;
++		}
++		if !patched {
++			let Ok(encoded) = surface.strip(plan, 0, size[1]) else { return Ok(false) };
++			Canvas::publish(
++				&mut self.detail_canvas,
++				ctx,
++				id,
++				&encoded,
++				size,
++				Self::detail_capacity(geo, size),
++				&out,
++			)?;
++		}
++		let detail = self.detail.as_mut().unwrap();
++		detail.plan = plan;
++		detail.size = size;
++		self.set_view(Arc::clone(page), geo, Some(kitty_view.clone()));
++		Ok(true)
++	}
++
++	fn pan_by(&mut self, direction: i64, rows: u16) -> Result<bool> {
++		let Some(view) = &self.view else { return Ok(false) };
++		let position = self
++			.pan
++			.as_ref()
++			.filter(|(key, _)| *key == view.page.key)
++			.map_or(0.5, |(_, position)| *position);
++		let Some((geo, position)) = view.geometry.at(position).scrolled(direction, rows) else {
++			return Ok(false);
++		};
++		let (page, kitty) = (Arc::clone(&view.page), view.kitty.clone());
++		let key = page.key.clone();
++		if let Some(kitty) = kitty
++			&& !self.scroll_detail(&kitty, &page, geo, position)?
++		{
++			self.draw_kitty(kitty, page, geo, position)?;
++		}
++		self.pan = Some((key, position));
++		Ok(true)
++	}
++}
++
++/// Updates the zoom and returns whether the previewer needs to reload the image.
++pub fn zoom(path: PathBuf, step: i64) -> bool {
++	let mut state = STATE.lock().unwrap();
++	let old = state.zoom.as_ref().filter(|(p, _)| *p == path).map_or(FIT, |(_, l)| *l);
++	let new = (old as i64).saturating_add(step).clamp(0, LEVELS.len() as i64 - 1) as usize;
++	if old == new {
++		return false;
++	}
++	let visible = state.view.as_ref().and_then(|view| {
++		(view.page.pdf == path).then_some((
++			Arc::clone(&view.page),
++			view.kitty.clone()?,
++			view.geometry.viewport,
++		))
++	});
++	state.zoom = Some((path, new));
++	state.wheel_scroll = None;
++	state.cancel_drag_scroll();
++	state.cancel_render();
++	if let Some((page, kitty, viewport)) = visible
++		&& let Some((geo, position)) = state.visible_geometry(viewport, &page)
++	{
++		return state.draw_kitty(kitty, page, geo, position).is_err();
++	}
++	true
++}
++
++pub async fn show(pdf: PathBuf, raster: PathBuf, index: usize, area: Rect) -> Result<bool> {
++	if !ADAPTOR.get().uses_wezterm() {
++		return Ok(false);
++	}
++
++	let preview = {
++		let mut state = STATE.lock().unwrap();
++		state.preview += 1;
++		state.preview
++	};
++	let (page, ctx) = tokio::join!(Page::load(raster, pdf, index, preview), Context::get());
++	let page = page?;
++	let viewport = Viewport::new(area, ctx);
++
++	if let Some(ctx) = ctx {
++		let Some(fit) = Geometry::new(viewport, page.size, 100, 0.5) else { return Ok(true) };
++		let fitted = page.fitted(Plan::screen(fit)).await;
++		let mut state = STATE.lock().unwrap();
++		if state.preview == preview
++			&& let Some((geo, position)) = state.visible_geometry(viewport, &page)
++		{
++			ADAPTOR.get().hide_raster()?;
++			state.draw_kitty(KittyView { ctx, fitted }, page, geo, position)?;
++		}
++		return Ok(true);
++	}
++
++	let Some((geo, _)) = STATE.lock().unwrap().visible_geometry(viewport, &page) else {
++		return Ok(true);
++	};
++	let jpeg = page.view_jpeg(geo).await?;
++
++	let mut state = STATE.lock().unwrap();
++	if state.preview == preview
++		&& let Some((current, _)) = state.visible_geometry(viewport, &page)
++		&& (current.zoom, current.crop, current.pixels) == (geo.zoom, geo.crop, geo.pixels)
++	{
++		state.hide_graphics(false)?;
++		Iip::show_jpeg(&jpeg, area, geo.pixels[0], geo.pixels[1])?;
++		state.set_view(page, geo, None);
++	}
++	Ok(true)
++}
++
++pub enum Scroll {
++	Pass,
++	Done,
++	Refresh,
++}
++
++pub fn scroll(event: MouseEvent) -> Result<Scroll> {
++	let direction = match event.kind {
++		MouseEventKind::ScrollUp => -1,
++		MouseEventKind::ScrollDown => 1,
++		_ => return Ok(Scroll::Pass),
++	};
++	let mut state = STATE.lock().unwrap();
++	let Some(view) = &state.view else { return Ok(Scroll::Pass) };
++	let geo = view.geometry;
++	if !geo.viewport.bounds.contains(Position::new(event.column, event.row))
++		|| geo.crop[3] == geo.source[1]
++	{
++		state.wheel_scroll = None;
++		return Ok(Scroll::Pass);
++	}
++	let refresh = view.kitty.is_none();
++	if !refresh {
++		// The wheel takes over until the drag moves into another terminal cell.
++		state.cancel_drag_scroll();
++		if !state.accept_wheel(direction) {
++			return Ok(Scroll::Done);
++		}
++	}
++	let moved = state.pan_by(direction, 3)?;
++	if !moved {
++		state.wheel_scroll = None;
++	}
++	if moved && refresh { Ok(Scroll::Refresh) } else { Ok(Scroll::Done) }
++}
++
++pub fn hide() {
++	let mut state = STATE.lock().unwrap();
++	_ = state.hide(false);
++	state.page = None;
++}
++
++pub fn focus(focused: bool) -> bool {
++	FOCUSED.store(focused, Ordering::Relaxed);
++	let mut state = STATE.lock().unwrap();
++	if focused {
++		return std::mem::take(&mut state.focus_refresh);
++	}
++	state.focus_refresh |= state.view.is_some();
++	_ = state.hide(true);
++	false
++}
++
++pub fn shutdown() {
++	FOCUSED.store(false, Ordering::Relaxed);
++	{
++		let mut state = STATE.lock().unwrap();
++		_ = state.hide(false);
++		let mut out = String::new();
++		kitty::delete(&mut out, state.image_id, true);
++		kitty::delete(&mut out, state.image_id + 1, true);
++		_ = kitty::flush(&out);
++	}
++	kitty::restore_passthrough();
++}
++
++impl View {
++	fn new(page: Arc<Page>, geometry: Geometry, kitty: Option<KittyView>) -> Self {
++		Self { page, geometry, kitty, drag: None, highlight: Highlight::default() }
++	}
++
++	fn clear_highlight(&mut self) {
++		self.highlight.update(self.geometry, None);
++	}
++
++	fn drag_direction(&self) -> Option<i64> {
++		self.kitty.as_ref()?;
++		let (_, row) = self.drag.as_ref()?.last_cell?;
++		let geo = self.geometry;
++		if row <= geo.area.top() && geo.crop[1] > 0 {
++			Some(-1)
++		} else if row >= geo.area.bottom().saturating_sub(1)
++			&& geo.crop[1] + geo.crop[3] < geo.source[1]
++		{
++			Some(1)
++		} else {
++			None
++		}
++	}
++
++	fn select(&mut self, cell: (u16, u16), copy: bool) -> Option<String> {
++		let (x, y) = self.geometry.position(cell.0, cell.1);
++		let drag = self.drag.as_mut()?;
++		let text = self.page.text.lock().unwrap();
++		let text = text.as_ref()?;
++		let start = match drag.start {
++			Some(start) => start,
++			None => *drag.start.insert(text.nearest(drag.anchor.0, drag.anchor.1)?),
++		};
++		let end = text.nearest(x, y)?;
++		let (start, end) = (start.min(end), start.max(end));
++		if self.kitty.is_some() {
++			self.highlight.update(self.geometry, Some((text, start, end)));
++		}
++		copy.then(|| text.copy(start, end))
++	}
++}
++
++pub fn mouse(event: MouseEvent) -> Option<Option<String>> {
++	let mut state = STATE.lock().unwrap();
++	let view = state.view.as_mut()?;
++	let area = view.geometry.area;
++	let inside =
++		(area.x..area.right()).contains(&event.column) && (area.y..area.bottom()).contains(&event.row);
++	let cell = (event.column, event.row);
++	let copied = match event.kind {
++		MouseEventKind::Down(MouseButton::Left) if inside => {
++			view.clear_highlight();
++			view.drag =
++				Some(Drag { anchor: view.geometry.position(cell.0, cell.1), start: None, last_cell: None });
++			None
++		}
++		MouseEventKind::Drag(MouseButton::Left) => {
++			let drag = view.drag.as_mut()?;
++			if drag.last_cell == Some(cell) {
++				return Some(None);
++			}
++			drag.last_cell = Some(cell);
++			if view.kitty.is_some() {
++				view.select(cell, false);
++			}
++			None
++		}
++		MouseEventKind::Up(MouseButton::Left) => {
++			let copied = view.drag.as_ref()?.last_cell.and_then(|_| view.select(cell, true));
++			view.drag = None;
++			copied
++		}
++		_ => return None,
++	};
++	state.sync_drag_scroll();
++	Some(copied)
++}
+diff --git a/yazi-adapter/src/pdf/detail.rs b/yazi-adapter/src/pdf/detail.rs
+new file mode 100644
+index 0000000..a1d2d4f
+--- /dev/null
++++ b/yazi-adapter/src/pdf/detail.rs
+@@ -0,0 +1,385 @@
++use std::{io::Cursor, path::Path, process::Stdio, time::Duration};
++
++use anyhow::{Result, ensure};
++use image::{
++	ExtendedColorType, ImageEncoder, ImageFormat, ImageReader,
++	codecs::png::{CompressionType, FilterType, PngEncoder},
++};
++use tokio::{
++	io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
++	process::{Child, Command},
++	sync::Semaphore,
++	time::timeout,
++};
++use yazi_config::YAZI;
++
++use super::{Geometry, LEVELS};
++
++pub(super) const DETAIL_MAX_SIDE: u32 = 1980;
++const SCROLL_MAX_HEIGHT: u32 = 5940;
++const HIGH_MIN_GAIN: f64 = 1.12;
++pub(super) const RASTER_LIMIT: u64 = 4_000_000;
++static SUPERSAMPLE_WORKER: Semaphore = Semaphore::const_new(1);
++
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum Scale {
++	Uniform(u32),
++	Screen([u32; 2]),
++}
++
++#[derive(Clone, Copy, Eq, PartialEq)]
++pub(super) struct Plan {
++	region: [u32; 4],
++	scale: Scale,
++	slice: [u32; 4],
++	page_height: u32,
++}
++
++pub(super) struct Rendered {
++	pub encoded: Vec<u8>,
++	pub size: [u32; 2],
++	pub surface: Option<Surface>,
++}
++
++pub(super) struct Surface {
++	plan: Plan,
++	height: u32,
++	pixels: Vec<u8>,
++}
++
++impl Surface {
++	pub fn contains(&self, plan: Plan) -> bool {
++		self.plan.same_sampling(plan) && plan.top() + plan.size()[1] <= self.height
++	}
++
++	pub fn strip(&self, plan: Plan, row: u32, rows: u32) -> Result<Vec<u8>> {
++		encode_png(self.rows(plan, row, rows)?, plan.size()[0], rows)
++	}
++
++	fn rows(&self, plan: Plan, row: u32, rows: u32) -> Result<&[u8]> {
++		ensure!(self.contains(plan) && row + rows <= plan.size()[1], "Invalid PDF strip");
++		let stride = 3 * plan.size()[0] as usize;
++		let top = (plan.slice[1] + row) as usize * stride;
++		Ok(&self.pixels[top..top + rows as usize * stride])
++	}
++}
++
++fn encode_png(pixels: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
++	let mut png = Vec::new();
++	PngEncoder::new_with_quality(&mut png, CompressionType::Level(2), FilterType::Adaptive)
++		.write_image(pixels, w, h, ExtendedColorType::Rgb8)?;
++	ensure!(png.len() as u64 <= RASTER_LIMIT, "PDF raster exceeds the byte limit");
++	Ok(png)
++}
++
++async fn encode_webp(pixels: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
++	match timeout(Duration::from_millis(220), webp(pixels, w, h, "5", "70")).await {
++		Ok(result) => result,
++		Err(_) => timeout(Duration::from_secs(1), webp(pixels, w, h, "0", "85")).await?,
++	}
++}
++
++async fn webp(pixels: &[u8], w: u32, h: u32, level: &str, quality: &str) -> Result<Vec<u8>> {
++	let size = format!("{w}x{h}");
++	let mut child = Command::new("ffmpeg")
++		.args(["-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1"])
++		.args(["-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", &size, "-i", "pipe:0"])
++		.args([
++			"-frames:v",
++			"1",
++			"-threads",
++			"1",
++			"-c:v",
++			"libwebp",
++			"-lossless",
++			"1",
++			"-compression_level",
++			level,
++			"-quality",
++			quality,
++			"-f",
++			"image2pipe",
++			"pipe:1",
++		])
++		.stdin(Stdio::piped())
++		.stdout(Stdio::piped())
++		.stderr(Stdio::null())
++		.kill_on_drop(true)
++		.spawn()?;
++	let mut stdin = child.stdin.take().unwrap();
++	let mut stdout = child.stdout.take().unwrap().take(RASTER_LIMIT + 1);
++	let mut encoded = Vec::new();
++	tokio::try_join!(
++		async move {
++			stdin.write_all(pixels).await?;
++			stdin.shutdown().await
++		},
++		stdout.read_to_end(&mut encoded)
++	)?;
++	ensure!(encoded.len() as u64 <= RASTER_LIMIT, "PDF raster exceeds the byte limit");
++	ensure!(child.wait().await?.success() && !encoded.is_empty(), "Could not encode PDF WebP");
++	Ok(encoded)
++}
++
++impl Plan {
++	pub fn screen(geometry: Geometry) -> Self {
++		let [x, y, w, h] = geometry.crop;
++		let size = geometry.screen_pixels().map(|side| side.min(DETAIL_MAX_SIDE));
++		let scale = [
++			Self::project(geometry.source[0], size[0], w),
++			Self::project(geometry.source[1], size[1], h),
++		];
++		let slice = [
++			Self::project(x, scale[0], geometry.source[0]).min(scale[0].saturating_sub(size[0])),
++			Self::project(y, scale[1], geometry.source[1]).min(scale[1].saturating_sub(size[1])),
++			size[0],
++			size[1],
++		];
++		Self { region: geometry.crop, scale: Scale::Screen(scale), slice, page_height: scale[1] }
++	}
++
++	pub fn size(self) -> [u32; 2] {
++		[self.slice[2], self.slice[3]]
++	}
++
++	pub fn top(self) -> u32 {
++		self.slice[1]
++	}
++
++	pub fn same_sampling(self, other: Self) -> bool {
++		self.scale == other.scale
++			&& self.slice[0] == other.slice[0]
++			&& self.size()[0] == other.size()[0]
++	}
++
++	pub fn new(geometry: Geometry, position: f64) -> Option<Self> {
++		let anchor = match geometry.zoom {
++			125 | 150 => return Some(Self::screen(geometry)),
++			200 => 200,
++			250 | 300 => 250,
++			_ => return None,
++		};
++		let upscale = |geo: Geometry| {
++			(f64::from(geo.pixels[0]) / f64::from(geo.crop[2]))
++				.max(f64::from(geo.pixels[1]) / f64::from(geo.crop[3]))
++		};
++		if upscale(geometry) < HIGH_MIN_GAIN {
++			return None;
++		}
++
++		// Use the same position at each zoom so the smaller views fit inside this crop.
++		let largest = Geometry::new(geometry.viewport, geometry.source, *LEVELS.last()?, position)?;
++		let side = geometry.source[0].max(geometry.source[1]);
++		let limit = DETAIL_MAX_SIDE.min(u32::from(YAZI.preview.max_width.max(YAZI.preview.max_height)));
++		let (region, gain) = LEVELS
++			.into_iter()
++			.filter(|&level| (anchor..=geometry.zoom).contains(&level))
++			.find_map(|level| {
++				let region = Geometry::new(geometry.viewport, geometry.source, level, position)?.crop;
++				let gain = upscale(largest).min(f64::from(limit) / f64::from(region[2].max(region[3])));
++				(gain >= HIGH_MIN_GAIN).then_some((region, gain))
++			})?;
++
++		let [x, y, w, h] = region;
++		let scale = (f64::from(side) * gain).floor() as u32;
++		let project = |value| Self::project(value, scale, side);
++		let (left, top) = (project(x), project(y));
++		let slice = [left, top, (project(x + w) - left).min(limit), (project(y + h) - top).min(limit)];
++		Some(Self {
++			region,
++			scale: Scale::Uniform(scale),
++			slice,
++			page_height: u32::try_from(
++				(u64::from(geometry.source[1]) * u64::from(scale)).div_ceil(u64::from(side)),
++			)
++			.ok()?,
++		})
++	}
++
++	pub fn improves(self, displayed: Self) -> bool {
++		let density = |plan: Self| f64::from(plan.slice[2]) / f64::from(plan.region[2]);
++		match self.scale {
++			Scale::Screen(_) => self != displayed,
++			Scale::Uniform(_) => density(self) >= density(displayed) * 1.08,
++		}
++	}
++
++	pub fn crop(self, geometry: Geometry, size: [u32; 2]) -> Option<[u32; 4]> {
++		let [x, y, w, h] = self.region;
++		let [left, top, width, height] = geometry.crop;
++		if left < x || top < y || left + width > x + w || top + height > y + h {
++			return None;
++		}
++		if matches!(self.scale, Scale::Screen(_)) && self.region == geometry.crop {
++			return Some([0, 0, size[0], size[1]]);
++		}
++		let ([xs, ys], [sw, sh]) = match self.scale {
++			Scale::Uniform(side) => ([side; 2], [geometry.source[0].max(geometry.source[1]); 2]),
++			Scale::Screen(scale) => (scale, geometry.source),
++		};
++		let map = |position, axis: usize| {
++			Self::project(position, [xs, ys][axis], [sw, sh][axis])
++				.saturating_sub(self.slice[axis])
++				.min(size[axis])
++		};
++		let l = map(left, 0);
++		let t = map(top, 1);
++		let r = map(left + width, 0);
++		let b = map(top + height, 1);
++		(l < r && t < b).then_some([l, t, r - l, b - t])
++	}
++
++	fn project(value: u32, scale: u32, side: u32) -> u32 {
++		(f64::from(value) * f64::from(scale) / f64::from(side)).round() as u32
++	}
++
++	pub async fn render(self, file: &Path, index: usize, scroll: bool) -> Result<Rendered> {
++		if scroll && let Ok(raster) = self.render_pixels(file, index, true).await {
++			return Ok(raster);
++		}
++		if matches!(self.scale, Scale::Screen(_))
++			&& let Ok(raster) = self.render_pixels(file, index, false).await
++		{
++			return Ok(raster);
++		}
++		let (encoded, size) = self.render_jpeg(file, index).await?;
++		Ok(Rendered { encoded, size, surface: None })
++	}
++
++	async fn render_pixels(self, file: &Path, index: usize, scroll: bool) -> Result<Rendered> {
++		let [w, h] = self.size();
++		let factor = if matches!(self.scale, Scale::Screen(_)) { 2 } else { 1 };
++		let mut raster = self;
++		if scroll {
++			ensure!(self.page_height <= SCROLL_MAX_HEIGHT, "PDF render is too tall to cache");
++			raster.slice[1] = 0;
++			raster.slice[3] = self.page_height;
++		}
++		let permit = SUPERSAMPLE_WORKER.acquire().await?;
++		let mut child = raster.spawn_renderer(file, index, factor, &[])?;
++		let mut stdout = BufReader::with_capacity(64 * 1024, child.stdout.take().unwrap());
++		let (pixels, height) = timeout(Duration::from_secs(3), async {
++			let mut header = String::new();
++			stdout.read_line(&mut header).await?;
++			ensure!(header == "P6\n", "Unexpected PDF raster header");
++			header.clear();
++			stdout.read_line(&mut header).await?;
++			let mut size = header.split_ascii_whitespace().map(str::parse::<u32>);
++			let rw = size.next().transpose()?.unwrap_or_default();
++			let rh = size.next().transpose()?.unwrap_or_default();
++			header.clear();
++			stdout.read_line(&mut header).await?;
++			ensure!(
++				header == "255\n"
++					&& rw == factor * w
++					&& rh % factor == 0
++					&& rh > 0
++					&& rh <= factor * raster.slice[3],
++				"Unexpected PDF raster dimensions"
++			);
++
++			let stride = 3 * w as usize;
++			let height = rh / factor;
++			let mut pixels = vec![0; stride * height as usize];
++			if factor == 1 {
++				stdout.read_exact(&mut pixels).await?;
++			} else {
++				let mut rows = vec![0; 4 * stride];
++				// Average each 2×2 block as it arrives, keeping two source rows in Yazi.
++				for row in pixels.chunks_exact_mut(stride) {
++					stdout.read_exact(&mut rows).await?;
++					let (top, bottom) = rows.split_at(2 * stride);
++					for ((dst, a), b) in
++						row.chunks_exact_mut(3).zip(top.chunks_exact(6)).zip(bottom.chunks_exact(6))
++					{
++						for c in 0..3 {
++							dst[c] = ((u16::from(a[c])
++								+ u16::from(a[c + 3])
++								+ u16::from(b[c])
++								+ u16::from(b[c + 3])
++								+ 2) / 4) as u8;
++						}
++					}
++				}
++			}
++			ensure!(stdout.read(&mut [0]).await? == 0, "Extra PDF raster data");
++			ensure!(child.wait().await?.success(), "Could not render PDF");
++			Ok::<_, anyhow::Error>((pixels, height))
++		})
++		.await??;
++		let surface = Surface { plan: raster, height, pixels };
++		let plan = if scroll { self } else { raster };
++		if let Ok(encoded) = encode_webp(surface.rows(plan, 0, h)?, w, h).await {
++			return Ok(Rendered { encoded, size: [w, h], surface: scroll.then_some(surface) });
++		}
++		tokio::task::spawn_blocking(move || {
++			let _permit = permit;
++			let encoded = surface.strip(plan, 0, h)?;
++			Ok(Rendered { encoded, size: [w, h], surface: scroll.then_some(surface) })
++		})
++		.await?
++	}
++
++	fn spawn_renderer(
++		self,
++		file: &Path,
++		index: usize,
++		factor: u32,
++		format: &[&str],
++	) -> Result<Child> {
++		let page = (index + 1).to_string();
++		let scale = match self.scale {
++			Scale::Uniform(side) => vec!["-scale-to".to_owned(), (side * factor).to_string()],
++			Scale::Screen([w, h]) => vec![
++				"-scale-to-x".to_owned(),
++				(w * factor).to_string(),
++				"-scale-to-y".to_owned(),
++				(h * factor).to_string(),
++			],
++		};
++		let [x, y, w, h] = self.slice.map(|v| (v * factor).to_string());
++		Ok(
++			Command::new("pdftoppm")
++				.env("LC_ALL", "C")
++				.args(["-f", &page, "-l", &page, "-singlefile"])
++				.args(scale)
++				.args(["-x", &x, "-y", &y, "-W", &w, "-H", &h])
++				.args(format)
++				.arg(file)
++				.stdin(Stdio::null())
++				.stdout(Stdio::piped())
++				.stderr(Stdio::null())
++				.kill_on_drop(true)
++				.spawn()?,
++		)
++	}
++
++	async fn render_jpeg(self, file: &Path, index: usize) -> Result<(Vec<u8>, [u32; 2])> {
++		let mut child = self.spawn_renderer(
++			file,
++			index,
++			1,
++			&["-jpeg", "-jpegopt", "quality=92,optimize=y,progressive=y"],
++		)?;
++		let mut stdout = child.stdout.take().unwrap().take(RASTER_LIMIT + 1);
++		timeout(Duration::from_secs(3), async {
++			let mut jpeg = Vec::new();
++			stdout.read_to_end(&mut jpeg).await?;
++			ensure!(jpeg.len() as u64 <= RASTER_LIMIT, "PDF detail raster exceeds the byte limit");
++			ensure!(child.wait().await?.success(), "Could not render PDF detail");
++			let (w, h) =
++				ImageReader::with_format(Cursor::new(&jpeg), ImageFormat::Jpeg).into_dimensions()?;
++			ensure!(
++				w > 0
++					&& h > 0
++					&& w <= DETAIL_MAX_SIDE
++					&& h <= DETAIL_MAX_SIDE
++					&& w.abs_diff(self.slice[2]) <= 2
++					&& h.abs_diff(self.slice[3]) <= 2,
++				"Unexpected PDF detail size"
++			);
++			Ok((jpeg, [w, h]))
++		})
++		.await?
++	}
++}
+diff --git a/yazi-adapter/src/pdf/kitty.rs b/yazi-adapter/src/pdf/kitty.rs
+new file mode 100644
+index 0000000..b9e1d0d
+--- /dev/null
++++ b/yazi-adapter/src/pdf/kitty.rs
+@@ -0,0 +1,281 @@
++use std::{
++	fmt::Write as _,
++	hash::{DefaultHasher, Hash, Hasher},
++	io::Write as _,
++	process::Stdio,
++	sync::atomic::{AtomicBool, AtomicU32, Ordering},
++	time::Duration,
++};
++
++use base64::{Engine, engine::general_purpose::STANDARD};
++use image::{
++	ExtendedColorType, ImageEncoder,
++	codecs::png::{CompressionType, FilterType, PngEncoder},
++};
++use ratatui::layout::Rect;
++use tokio::{process::Command, time::timeout};
++use yazi_emulator::{EMULATOR, Mux, TMUX};
++use yazi_tty::TTY;
++
++static PASSTHROUGH_CHANGED: AtomicBool = AtomicBool::new(false);
++static CANVAS_SEQUENCE: AtomicU32 = AtomicU32::new(0);
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) struct Context {
++	pub client: u64,
++	pub cell: Option<(u16, u16)>,
++	frame_limit: usize,
++	x: u16,
++	y: u16,
++}
++
++impl Context {
++	pub async fn get() -> Option<Self> {
++		if !EMULATOR.kitty || !TMUX.get() {
++			return None;
++		}
++
++		let pane = std::env::var("TMUX_PANE").ok()?;
++		if !pane
++			.strip_prefix('%')
++			.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
++		{
++			return None;
++		}
++
++		let output = timeout(Duration::from_millis(120), tmux(&[
++			"display-message", "-p", "-t", &pane,
++			"#{session_attached}|#{window_linked}|#{window_active}|#{pane_in_mode}|#{pane_active}|#{pane_left}|#{pane_top}|#{window_width}|#{window_height}|#{client_width}|#{client_height}|#{status}|#{status-position}|#{client_tty}|#{client_pid}|#{allow-passthrough}|#{focus-events}|#{client_cell_width}|#{client_cell_height}|#{input-buffer-size}",
++		]).output()).await.ok()?.ok()?;
++		let text = std::str::from_utf8(&output.stdout).ok()?;
++		let fields: Vec<_> = text.trim().split('|').collect();
++		let [
++			"1",
++			"0",
++			"1",
++			"0",
++			"1",
++			x,
++			y,
++			ww,
++			wh,
++			cw,
++			ch,
++			status,
++			status_position,
++			tty,
++			pid,
++			passthrough,
++			"on" | "1",
++			cell_width,
++			cell_height,
++			frame_limit,
++		] = fields.as_slice()
++		else {
++			return None;
++		};
++
++		if tty.is_empty() || pid.is_empty() || !matches!(*passthrough, "on" | "all") {
++			return None;
++		}
++		let status = match *status {
++			"on" => 1,
++			"off" => 0,
++			s => s.parse().ok()?,
++		};
++		if ww.parse::<u16>().ok()? != cw.parse::<u16>().ok()?
++			|| wh.parse::<u16>().ok()?.checked_add(status)? != ch.parse::<u16>().ok()?
++		{
++			return None;
++		}
++		if *passthrough == "on" {
++			let result = timeout(
++				Duration::from_millis(120),
++				tmux(&["set", "-p", "-t", &pane, "allow-passthrough", "all"]).status(),
++			)
++			.await
++			.ok()?
++			.ok()?;
++			if !result.success() {
++				return None;
++			}
++			PASSTHROUGH_CHANGED.store(true, Ordering::Relaxed);
++		}
++		let mut hash = DefaultHasher::new();
++		(tty, pid).hash(&mut hash);
++		let cell = cell_width
++			.parse::<u16>()
++			.ok()
++			.zip(cell_height.parse::<u16>().ok())
++			.filter(|&(w, h)| w > 0 && h > 0);
++		Some(Self {
++			client: hash.finish(),
++			cell,
++			frame_limit: frame_limit.parse::<usize>().unwrap_or_default().saturating_sub(512),
++			x: x.parse().ok()?,
++			y: y.parse::<u16>().ok()?.checked_add(if *status_position == "top" { status } else { 0 })?,
++		})
++	}
++
++	pub fn place(self, out: &mut String, id: u32, rect: Rect, crop: [u32; 4]) {
++		let [x, y, w, h] = crop;
++		// WezTerm detaches the old placement before reusing the same image ID and slot.
++		let _ = write!(
++			out,
++			"\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p=1,x={x},y={y},w={w},h={h},c={},r={},z=-1,C=1,q=2\x1b\\\x1b8",
++			u32::from(rect.y) + u32::from(self.y) + 1,
++			u32::from(rect.x) + u32::from(self.x) + 1,
++			rect.width,
++			rect.height
++		);
++	}
++}
++
++pub(super) struct Canvas {
++	client: u64,
++	size: [u32; 2],
++}
++
++impl Canvas {
++	fn fits(&self, ctx: Context, size: [u32; 2]) -> bool {
++		self.client == ctx.client && size[0] <= self.size[0] && size[1] <= self.size[1]
++	}
++
++	pub fn publish(
++		slot: &mut Option<Self>,
++		ctx: Context,
++		id: u32,
++		encoded: &[u8],
++		size: [u32; 2],
++		capacity: [u32; 2],
++		after: &str,
++	) -> anyhow::Result<()> {
++		if !Self::fits_frame(ctx, encoded) {
++			*slot = None;
++			return Ok(present(Some((id, encoded)), after)?);
++		}
++
++		let mut seed = None;
++		if !slot.as_ref().is_some_and(|canvas| canvas.fits(ctx, size)) {
++			let [w, h] = capacity.map(|side| side.max(8));
++			let mut blank = vec![0; (w * h) as usize];
++			// WezTerm deduplicates identical canvases. Give each mutable buffer its own pixels.
++			blank[..4].copy_from_slice(&id.to_le_bytes());
++			blank[4..8].copy_from_slice(&CANVAS_SEQUENCE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
++			let mut png = Vec::new();
++			PngEncoder::new_with_quality(&mut png, CompressionType::Level(2), FilterType::NoFilter)
++				.write_image(&blank, w, h, ExtendedColorType::L8)?;
++			seed = Some(png);
++			*slot = Some(Self { client: ctx.client, size: [w, h] });
++		}
++
++		let mut out = String::new();
++		Self::frame(&mut out, id, 0, encoded);
++		out.push_str(after);
++		Ok(present(seed.as_deref().map(|png| (id, png)), &out)?)
++	}
++
++	fn fits_frame(ctx: Context, encoded: &[u8]) -> bool {
++		base64::encoded_len(encoded.len(), true).is_some_and(|len| len <= ctx.frame_limit)
++	}
++
++	fn frame(out: &mut String, id: u32, y: u32, encoded: &[u8]) {
++		// WezTerm handles frame updates as individual APCs rather than accumulating chunks.
++		let _ = write!(out, "\x1b_Ga=f,t=d,f=100,i={id},r=1,X=1,y={y},q=2;");
++		STANDARD.encode_string(encoded, out);
++		out.push_str("\x1b\\");
++	}
++
++	pub fn scroll(
++		&self,
++		ctx: Context,
++		id: u32,
++		size: [u32; 2],
++		overlap: [u32; 3],
++		strip: (u32, &[u8]),
++		after: &str,
++	) -> std::io::Result<bool> {
++		let (incoming, encoded) = strip;
++		if !self.fits(ctx, size) || !Self::fits_frame(ctx, encoded) {
++			return Ok(false);
++		}
++		let [width, _] = size;
++		let [src, dst, rows] = overlap;
++		let mut out = String::new();
++		let _ =
++			write!(out, "\x1b_Ga=c,i={id},r=1,c=1,C=1,Y={src},y={dst},w={width},h={rows},q=2\x1b\\");
++		Self::frame(&mut out, id, incoming, encoded);
++		out.push_str(after);
++		flush(&out)?;
++		Ok(true)
++	}
++}
++
++fn tmux(args: &[&str]) -> Command {
++	let mut cmd = Command::new("tmux");
++	cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
++	cmd
++}
++
++pub(super) fn restore_passthrough() {
++	if PASSTHROUGH_CHANGED.swap(false, Ordering::Relaxed)
++		&& let Some(pane) = std::env::var_os("TMUX_PANE")
++	{
++		_ = std::process::Command::new("tmux")
++			.args(["set", "-p", "-t"])
++			.arg(pane)
++			.args(["allow-passthrough", "on"])
++			.stdin(Stdio::null())
++			.stdout(Stdio::null())
++			.stderr(Stdio::null())
++			.status();
++	}
++}
++
++fn upload(tty: &mut impl std::io::Write, id: u32, encoded_image: &[u8]) -> std::io::Result<()> {
++	// A Kitty data chunk contains at most 4096 base64 bytes. Batch whole commands
++	// into small tmux passthrough frames with a fixed buffer size.
++	let mut encoded = [0u8; 4096];
++	let mut out = String::with_capacity(64 * 1024);
++	let chunks = encoded_image.chunks(3072);
++	let count = chunks.len();
++	for (i, chunk) in chunks.enumerate() {
++		let more = u8::from(i + 1 < count);
++		let _ = if i == 0 {
++			write!(out, "\x1b_Ga=t,t=d,f=100,i={id},q=2,m={more};")
++		} else {
++			write!(out, "\x1b_Gq=2,m={more};")
++		};
++		let len = STANDARD.encode_slice(chunk, &mut encoded).unwrap();
++		out.push_str(std::str::from_utf8(&encoded[..len]).unwrap());
++		out.push_str("\x1b\\");
++		if out.len() >= 56 * 1024 {
++			tty.write_all(Mux::csi(&out).as_bytes())?;
++			out.clear();
++		}
++	}
++	if !out.is_empty() {
++		tty.write_all(Mux::csi(&out).as_bytes())?;
++	}
++	Ok(())
++}
++
++pub(super) fn delete(out: &mut String, id: u32, data: bool) {
++	let _ = write!(out, "\x1b_Ga=d,d={},i={id},q=2\x1b\\", if data { 'I' } else { 'i' });
++}
++
++pub(super) fn flush(out: &str) -> std::io::Result<()> {
++	if !out.is_empty() {
++		present(None, out)?;
++	}
++	Ok(())
++}
++
++fn present(image: Option<(u32, &[u8])>, frame: &str) -> std::io::Result<()> {
++	let mut tty = TTY.lockout();
++	if let Some((id, encoded)) = image {
++		upload(&mut *tty, id, encoded)?;
++	}
++	tty.write_all(Mux::csi(&format!("\x1b[?2026h{frame}\x1b[?2026l")).as_bytes())?;
++	tty.flush()
++}
+diff --git a/yazi-adapter/src/pdf/selection.rs b/yazi-adapter/src/pdf/selection.rs
+new file mode 100644
+index 0000000..f53852f
+--- /dev/null
++++ b/yazi-adapter/src/pdf/selection.rs
+@@ -0,0 +1,109 @@
++use std::{fmt::Write as _, io::Write as _};
++
++use yazi_tty::TTY;
++
++use super::{Geometry, text::Text};
++
++#[derive(Clone, Copy)]
++struct Span {
++	row: u16,
++	left: u16,
++	right: u16,
++}
++
++#[derive(Default)]
++struct Spans(Vec<Span>);
++
++impl Spans {
++	fn insert(&mut self, mut span: Span) {
++		let i = self.0.partition_point(|s| (s.row, s.right) < (span.row, span.left));
++		let j = self.0.partition_point(|s| (s.row, s.left) <= (span.row, span.right));
++		if i == j {
++			self.0.insert(i, span);
++		} else {
++			span.left = span.left.min(self.0[i].left);
++			span.right = span.right.max(self.0[j - 1].right);
++			self.0[i] = span;
++			self.0.drain(i + 1..j);
++		}
++	}
++
++	fn edges(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
++		self.0.iter().flat_map(|s| [(s.row, s.left), (s.row, s.right)])
++	}
++
++	fn changes(&self, next: &Self, mut paint: impl FnMut(Span, bool)) {
++		let (mut old, mut new) = (self.edges().peekable(), next.edges().peekable());
++		let (mut was, mut now) = (false, false);
++		let mut cursor = (0, 0);
++		while let Some(edge) = old.peek().into_iter().chain(new.peek()).copied().min() {
++			let (row, left) = cursor;
++			let right = edge.1;
++			if row == edge.0 && left < right && was != now {
++				paint(Span { row, left, right }, now);
++			}
++			was ^= old.next_if_eq(&edge).is_some();
++			now ^= new.next_if_eq(&edge).is_some();
++			cursor = edge;
++		}
++	}
++}
++
++#[derive(Default)]
++pub(super) struct Highlight {
++	range: Option<(usize, usize)>,
++	crop: Option<[u32; 4]>,
++	shown: Spans,
++	next: Spans,
++}
++
++impl Highlight {
++	pub fn update(&mut self, geo: Geometry, selection: Option<(&Text, usize, usize)>) {
++		let range = selection.map(|(_, start, end)| (start, end));
++		let crop = range.map(|_| geo.crop);
++		if self.range == range && self.crop == crop {
++			return;
++		}
++		self.next.0.clear();
++		if let Some((text, start, end)) = selection {
++			for bounds in text.selected_lines(start, end) {
++				let rect = geo.cells(bounds);
++				if rect.width == 0 {
++					continue;
++				}
++				for row in rect.top()..rect.bottom() {
++					self.next.insert(Span { row, left: rect.left(), right: rect.right() });
++				}
++			}
++		}
++
++		let mut out = String::new();
++		let mut blue = false;
++		self.shown.changes(&self.next, |span, enabled| {
++			if out.is_empty() {
++				out.push_str("\x1b7\x1b[0m");
++			}
++			if blue != enabled {
++				out.push_str(if enabled { "\x1b[38;2;117;163;244m" } else { "\x1b[39m" });
++				blue = enabled;
++			}
++			let x = u32::from(geo.area.x) + u32::from(span.left) + 1;
++			let y = u32::from(geo.area.y) + u32::from(span.row) + 1;
++			let _ = write!(out, "\x1b[{y};{x}H");
++			// REP in WezTerm repeats image references along with the previous character.
++			out.extend(std::iter::repeat_n(
++				if enabled { '░' } else { ' ' },
++				(span.right - span.left) as usize,
++			));
++		});
++		if !out.is_empty() {
++			out.push_str("\x1b8");
++			// Ordinary terminal text lets tmux keep these changes in the owning pane.
++			let mut tty = TTY.lockout();
++			_ = tty.write_all(out.as_bytes()).and_then(|_| tty.flush());
++		}
++		std::mem::swap(&mut self.shown, &mut self.next);
++		self.range = range;
++		self.crop = crop;
++	}
++}
+diff --git a/yazi-adapter/src/pdf/text.rs b/yazi-adapter/src/pdf/text.rs
+new file mode 100644
+index 0000000..64a339a
+--- /dev/null
++++ b/yazi-adapter/src/pdf/text.rs
+@@ -0,0 +1,157 @@
++use std::{path::Path, process::Stdio, time::Duration};
++
++use anyhow::{Result, ensure};
++use quick_xml::{
++	Reader,
++	events::{BytesStart, Event},
++};
++use tokio::{io::AsyncReadExt, process::Command, time::timeout};
++
++#[derive(Clone, Copy)]
++pub(super) struct Bounds {
++	pub left: f64,
++	pub top: f64,
++	pub right: f64,
++	pub bottom: f64,
++}
++
++impl Bounds {
++	fn distance(self, x: f64, y: f64) -> f64 {
++		let dx = (self.left - x).max(x - self.right).max(0.0);
++		let dy = (self.top - y).max(y - self.bottom).max(0.0);
++		dx * dx + dy * dy * 4.0
++	}
++}
++
++struct Word {
++	bounds: Bounds,
++	line: usize,
++	text: String,
++}
++
++pub(super) struct Text(Vec<Word>);
++
++impl Text {
++	pub fn nearest(&self, x: f64, y: f64) -> Option<usize> {
++		self
++			.0
++			.iter()
++			.enumerate()
++			.min_by(|(_, a), (_, b)| a.bounds.distance(x, y).total_cmp(&b.bounds.distance(x, y)))
++			.map(|(i, _)| i)
++	}
++
++	pub fn copy(&self, start: usize, end: usize) -> String {
++		let mut out = String::new();
++		let mut previous = None;
++		for word in &self.0[start..=end] {
++			if out.len() + word.text.len() >= 64_000 {
++				break;
++			}
++			if let Some(line) = previous {
++				out.push(if line == word.line { ' ' } else { '\n' });
++			}
++			out.push_str(&word.text);
++			previous = Some(word.line);
++		}
++		out
++	}
++
++	pub fn selected_lines(&self, start: usize, end: usize) -> impl Iterator<Item = Bounds> + '_ {
++		self.0[start..=end].chunk_by(|a, b| a.line == b.line).filter_map(|line| {
++			line.iter().map(|word| word.bounds).reduce(|a, b| Bounds {
++				left: a.left.min(b.left),
++				top: a.top.min(b.top),
++				right: a.right.max(b.right),
++				bottom: a.bottom.max(b.bottom),
++			})
++		})
++	}
++
++	pub async fn read(path: &Path, page: usize) -> Result<Self> {
++		const LIMIT: u64 = 8_000_000;
++		let index = (page + 1).to_string();
++		let mut child = Command::new("pdftotext")
++			.env("LC_ALL", "C")
++			.args(["-f", &index, "-l", &index, "-enc", "UTF-8", "-bbox-layout"])
++			.arg(path)
++			.arg("-")
++			.stdin(Stdio::null())
++			.stderr(Stdio::null())
++			.stdout(Stdio::piped())
++			.kill_on_drop(true)
++			.spawn()?;
++		let stdout = child.stdout.take().unwrap();
++		timeout(Duration::from_secs(10), async {
++			let mut xml = Vec::new();
++			stdout.take(LIMIT + 1).read_to_end(&mut xml).await?;
++			ensure!(xml.len() as u64 <= LIMIT, "PDF text layer exceeds the limit");
++			ensure!(child.wait().await?.success(), "Could not read PDF text");
++			tokio::task::spawn_blocking(move || Self::parse(&xml)).await?
++		})
++		.await?
++	}
++
++	fn parse(xml: &[u8]) -> Result<Self> {
++		fn attr(e: &BytesStart<'_>, key: &str) -> Option<f64> {
++			let a = e.try_get_attribute(key).ok()??;
++			let n: f64 = std::str::from_utf8(&a.value).ok()?.parse().ok()?;
++			n.is_finite().then_some(n)
++		}
++
++		fn bounds(e: &BytesStart<'_>, w: f64, h: f64) -> Option<Bounds> {
++			if w <= 0.0 || h <= 0.0 {
++				return None;
++			}
++			let pos = Bounds {
++				left: attr(e, "xMin")? / w,
++				top: attr(e, "yMin")? / h,
++				right: attr(e, "xMax")? / w,
++				bottom: attr(e, "yMax")? / h,
++			};
++			(pos.left < pos.right && pos.top < pos.bottom).then_some(pos)
++		}
++
++		let mut reader = Reader::from_reader(xml);
++		let (mut w, mut h, mut line) = (0.0, 0.0, 0);
++		let mut words = Vec::new();
++		let mut word = None;
++		loop {
++			match reader.read_event()? {
++				Event::Start(e) if e.name().as_ref() == b"page" => {
++					w = attr(&e, "width").unwrap_or_default();
++					h = attr(&e, "height").unwrap_or_default();
++				}
++				Event::Start(e) if e.name().as_ref() == b"line" => line += 1,
++				Event::Start(e) if e.name().as_ref() == b"word" => {
++					word = bounds(&e, w, h).map(|bounds| Word { bounds, line, text: String::new() });
++				}
++				Event::Text(e) => {
++					if let Some(word) = &mut word {
++						word.text.push_str(&e.decode()?);
++					}
++				}
++				Event::GeneralRef(e) => {
++					if let Some(word) = &mut word {
++						let ch = match e.decode()?.as_ref() {
++							"amp" => Some('&'),
++							"lt" => Some('<'),
++							"gt" => Some('>'),
++							"quot" => Some('"'),
++							"apos" => Some('\''),
++							_ => e.resolve_char_ref()?,
++						};
++						word.text.extend(ch);
++					}
++				}
++				Event::End(e) if e.name().as_ref() == b"word" => {
++					if let Some(word) = word.take().filter(|word| !word.text.trim().is_empty()) {
++						words.push(word);
++					}
++				}
++				Event::Eof => return Ok(Self(words)),
++				_ => {}
++			}
++		}
++	}
++}
+diff --git a/yazi-emulator/src/emulator.rs b/yazi-emulator/src/emulator.rs
+index cf04213..7ed9001 100644
+--- a/yazi-emulator/src/emulator.rs
++++ b/yazi-emulator/src/emulator.rs
+@@ -20,6 +20,7 @@ pub struct Emulator {
+ 	pub light:     bool,
+ 	pub csi_16t:   (u16, u16),
+ 	pub force_16t: bool,
++	pub kitty:     bool,
+ }
+ 
+ impl Default for Emulator {
+@@ -30,6 +31,7 @@ impl Default for Emulator {
+ 			light:     false,
+ 			csi_16t:   (0, 0),
+ 			force_16t: false,
++			kitty:     false,
+ 		}
+ 	}
+ }
+@@ -40,7 +42,7 @@ impl Emulator {
+ 		enable_raw_mode()?;
+ 
+ 		let resort = Brand::from_env();
+-		let kgp_seq = if resort.is_none() {
++		let kgp_seq = if resort.is_none() || resort == Some(Brand::WezTerm) {
+ 			Mux::csi("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\")
+ 		} else {
+ 			"".into()
+@@ -76,6 +78,7 @@ impl Emulator {
+ 			light: Self::light_bg(&resp).unwrap_or_default(),
+ 			csi_16t,
+ 			force_16t: Self::force_16t(csi_16t),
++			kitty: resp.contains("\x1b_Gi=31;OK"),
+ 		})
+ 	}
+ 
+diff --git a/yazi-fm/src/dispatcher.rs b/yazi-fm/src/dispatcher.rs
+index eb46e2b..724b914 100644
+--- a/yazi-fm/src/dispatcher.rs
++++ b/yazi-fm/src/dispatcher.rs
+@@ -4,9 +4,13 @@ use anyhow::Result;
+ use crossterm::event::{KeyEvent, MouseEvent};
+ use tracing::warn;
+ use yazi_actor::Ctx;
++use yazi_adapter::pdf::{self, Scroll};
+ use yazi_config::keymap::Key;
+ use yazi_macro::{act, emit};
+-use yazi_shared::event::{ActionCow, Event, NEED_RENDER};
++use yazi_shared::{
++	Layer,
++	event::{ActionCow, Event, NEED_RENDER},
++};
+ use yazi_widgets::input::InputMode;
+ 
+ use crate::{Executor, Router, app::App};
+@@ -16,7 +20,9 @@ pub(super) struct Dispatcher<'a> {
+ }
+ 
+ impl<'a> Dispatcher<'a> {
+-	pub(super) fn new(app: &'a mut App) -> Self { Self { app } }
++	pub(super) fn new(app: &'a mut App) -> Self {
++		Self { app }
++	}
+ 
+ 	pub(super) fn dispatch(&mut self, event: Event) {
+ 		let result = match event {
+@@ -73,6 +79,22 @@ impl<'a> Dispatcher<'a> {
+ 	}
+ 
+ 	fn dispatch_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
++		if self.app.core.layer() == Layer::Mgr {
++			match pdf::scroll(mouse)? {
++				Scroll::Pass => {}
++				Scroll::Done => return Ok(()),
++				Scroll::Refresh => {
++					let cx = &mut Ctx::active(&mut self.app.core, &mut self.app.term);
++					return act!(mgr:peek, cx, yazi_parser::mgr::PeekForm::from(true)).map(|_| ());
++				}
++			}
++			if let Some(selection) = pdf::mouse(mouse) {
++				if let Some(text) = selection {
++					tokio::spawn(async move { yazi_widgets::CLIPBOARD.set(text).await });
++				}
++				return Ok(());
++			}
++		}
+ 		let cx = &mut Ctx::active(&mut self.app.core, &mut self.app.term);
+ 		act!(app:mouse, cx, mouse).map(|_| ())
+ 	}
+@@ -84,7 +106,11 @@ impl<'a> Dispatcher<'a> {
+ 
+ 	fn dispatch_focus(&mut self) -> Result<()> {
+ 		let cx = &mut Ctx::active(&mut self.app.core, &mut self.app.term);
+-		act!(app:focus, cx).map(|_| ())
++		act!(app:focus, cx)?;
++		if yazi_adapter::pdf::focus(true) {
++			act!(mgr:peek, cx, yazi_parser::mgr::PeekForm::from(true))?;
++		}
++		Ok(())
+ 	}
+ 
+ 	fn dispatch_paste(&mut self, str: String) -> Result<()> {
+diff --git a/yazi-fm/src/signals.rs b/yazi-fm/src/signals.rs
+index b01d1a7..d96a9e9 100644
+--- a/yazi-fm/src/signals.rs
++++ b/yazi-fm/src/signals.rs
+@@ -60,6 +60,7 @@ impl Signals {
+ 			}
+ 			CrosstermEvent::Resize(..) => Event::Resize.emit(),
+ 			CrosstermEvent::FocusGained => Event::Focus.emit(),
++			CrosstermEvent::FocusLost => { yazi_adapter::pdf::focus(false); }
+ 			CrosstermEvent::Paste(str) => Event::Paste(str).emit(),
+ 			_ => {}
+ 		}
+diff --git a/yazi-plugin/src/utils/image.rs b/yazi-plugin/src/utils/image.rs
+index b34f93f..8c7ef76 100644
+--- a/yazi-plugin/src/utils/image.rs
++++ b/yazi-plugin/src/utils/image.rs
+@@ -7,6 +7,25 @@ use yazi_shared::url::{AsUrl, UrlLike};
+ use super::Utils;
+ 
+ impl Utils {
++	pub(super) fn pdf_show(lua: &Lua) -> mlua::Result<Function> {
++		lua.create_async_function(
++			|lua, (pdf, raster, index, rect): (UrlRef, UrlRef, usize, Rect)| async move {
++				let pdf = pdf.as_url().unified_path().into_owned();
++				let raster = raster.as_url().unified_path().into_owned();
++				match yazi_adapter::pdf::show(pdf, raster, index, *rect).await {
++					Ok(shown) => shown.into_lua_multi(&lua),
++					Err(e) => (false, Error::custom(e.to_string())).into_lua_multi(&lua),
++				}
++			},
++		)
++	}
++
++	pub(super) fn pdf_zoom(lua: &Lua) -> mlua::Result<Function> {
++		lua.create_function(|_, (url, step): (UrlRef, i64)| {
++			Ok(yazi_adapter::pdf::zoom(url.as_url().unified_path().into_owned(), step))
++		})
++	}
++
+ 	pub(super) fn image_info(lua: &Lua) -> mlua::Result<Function> {
+ 		lua.create_async_function(|lua, url: UrlRef| async move {
+ 			let path = url.as_url().unified_path().into_owned();
+diff --git a/yazi-plugin/src/utils/utils.rs b/yazi-plugin/src/utils/utils.rs
+index 1024571..1562605 100644
+--- a/yazi-plugin/src/utils/utils.rs
++++ b/yazi-plugin/src/utils/utils.rs
+@@ -24,6 +24,8 @@ pub fn compose(
+ 			b"image_info" => Utils::image_info(lua)?,
+ 			b"image_show" => Utils::image_show(lua)?,
+ 			b"image_precache" => Utils::image_precache(lua)?,
++			b"pdf_show" if yazi_adapter::ADAPTOR.get().uses_wezterm() => Utils::pdf_show(lua)?,
++			b"pdf_zoom" if yazi_adapter::ADAPTOR.get().uses_wezterm() => Utils::pdf_zoom(lua)?,
+ 
+ 			// JSON
+ 			b"json_encode" => Utils::json_encode(lua)?,
+@@ -91,7 +93,9 @@ pub fn compose(
+ 		.into_lua(lua)
+ 	}
+ 
+-	fn set(_: &Lua, _: &[u8], value: Value) -> mlua::Result<Value> { Ok(value) }
++	fn set(_: &Lua, _: &[u8], value: Value) -> mlua::Result<Value> {
++		Ok(value)
++	}
+ 
+ 	Composer::new(move |lua, key| get(lua, key, isolate), set)
+ }
