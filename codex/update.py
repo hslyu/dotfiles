@@ -3,8 +3,10 @@
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -15,6 +17,7 @@ HERE=Path(__file__).resolve().parent/'inline'
 CACHE=Path(os.environ.get('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'codex-inline'
 PATCH_FILES=('patch.py','frame_output.rs','inline_media.rs','inline_kitty.rs','inline_raster.rs',
              'raster.Cargo.toml','render.py','sidebar_pdf.rs','ropen.rs')
+HOST_BINARY='codex-code-mode-host'
 
 
 def run(args, **kwargs):
@@ -33,6 +36,80 @@ def native_version(native):
     match=re.fullmatch(r'codex-cli (\d+\.\d+\.\d+(?:-[\w.-]+)?)\s*',output)
     if not match: raise RuntimeError('Cannot identify the installed Codex version')
     return match[1]
+
+
+def executable(path):
+    return path.is_file() and os.access(path,os.X_OK)
+
+
+def runtime_ready(binary,version):
+    root=binary.parent.parent
+    try:
+        manifest=json.loads((root/'codex-package.json').read_bytes())
+    except (OSError,ValueError):
+        return False
+    return (isinstance(manifest,dict) and manifest.get('version')==version
+            and binary.parent.name=='bin' and executable(binary)
+            and any(executable(root/name/HOST_BINARY) for name in ('bin','codex-resources')))
+
+
+def native_runtime(native,version):
+    """Find the runtime shipped alongside the matching native CLI."""
+    native=Path(native).resolve(strict=True)
+    if native.suffix!='.js':
+        candidates=[native.parent.parent]
+    else:
+        package_root=native.parent.parent
+        platform_names={'Linux':'linux','Darwin':'darwin'}
+        architectures={'x86_64':'x64','aarch64':'arm64','arm64':'arm64'}
+        system=platform_names.get(platform.system())
+        arch=architectures.get(platform.machine())
+        if not system or not arch:
+            raise RuntimeError('Unsupported platform for the Codex runtime')
+        cpu='x86_64' if arch=='x64' else 'aarch64'
+        target=f'{cpu}-unknown-linux-musl' if system=='linux' else f'{cpu}-apple-darwin'
+        platform_package=f'codex-{system}-{arch}'
+        candidates=[
+            package_root/'node_modules'/'@openai'/platform_package/'vendor'/target,
+            package_root.parent/platform_package/'vendor'/target,
+            package_root/'vendor'/target,
+        ]
+    for root in candidates:
+        if runtime_ready(root/'bin'/'codex',version):
+            return root
+    raise RuntimeError(f'Native Codex {version} runtime is missing {HOST_BINARY}; reinstall the matching npm package')
+
+
+def install_runtime(runtime,candidate,destination,version,*,reuse=False):
+    root=destination.parent.parent
+    root.parent.mkdir(parents=True,exist_ok=True)
+
+    def skip_entrypoint(directory,names):
+        return ['codex'] if Path(directory)==runtime/'bin' else []
+
+    with tempfile.TemporaryDirectory(prefix='.codex-runtime-',dir=root.parent) as temporary:
+        temporary=Path(temporary)
+        staged=temporary/'runtime'
+        shutil.copytree(runtime,staged,ignore=skip_entrypoint)
+        binary=staged/'bin'/'codex'
+        if reuse:
+            try:
+                os.link(candidate,binary)
+            except OSError:
+                shutil.copy2(candidate,binary)
+        else:
+            shutil.copy2(candidate,binary)
+        if not runtime_ready(binary,version):
+            raise RuntimeError('Staged Codex runtime is incomplete')
+        previous=temporary/'previous'
+        if root.exists():
+            root.replace(previous)
+        try:
+            staged.replace(root)
+        except OSError:
+            if previous.exists():
+                previous.replace(root)
+            raise
 
 
 def toolchain(source,log):
@@ -58,22 +135,27 @@ def toolchain(source,log):
 def prepare(native,adopt=None,*,cached_only=False,adopt_fingerprint=None):
     version=native_version(native)
     active=CACHE/'active'/f'codex-{version}'
-    if cached_only and active.is_file():return active.resolve()
+    if cached_only and active.is_file() and runtime_ready(active.resolve(),version):
+        return active.resolve()
     files={name:(HERE/name).read_bytes() for name in PATCH_FILES}
     revision=fingerprint(files)
     if adopt and adopt_fingerprint!=revision:
         raise RuntimeError('Patch sources changed since this build; rebuild before adopting it')
-    destination=CACHE/'bin'/f'codex-{version}-{revision}'
-    if destination.exists():return destination
+    release=f'codex-{version}-{revision}'
+    destination=CACHE/'releases'/release/'bin'/'codex'
+    if runtime_ready(destination,version):return destination
     if cached_only:return None
     CACHE.mkdir(parents=True,exist_ok=True)
     with (CACHE/'build.lock').open('w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        if destination.exists():return destination
-        destination.parent.mkdir(parents=True,exist_ok=True)
+        if runtime_ready(destination,version):return destination
+        runtime=native_runtime(native,version)
+        legacy=CACHE/'bin'/release
         if adopt:
             candidate=Path(adopt).resolve(strict=True)
             if native_version(str(candidate))!=version:raise RuntimeError('Build version differs from npm version')
+        elif executable(legacy):
+            candidate=legacy
         else:
             logfile=CACHE/f'build-{version}-{revision}.log'
             print(f'[codex-inline] Building Codex {version}; log: {logfile}',file=sys.stderr,flush=True)
@@ -98,11 +180,7 @@ def prepare(native,adopt=None,*,cached_only=False,adopt_fingerprint=None):
                     if native_version(str(candidate))!=version:raise RuntimeError('Build version verification failed')
                 except Exception as error:
                     raise RuntimeError(f'Patch/build failed; installed npm CLI is intact. See {logfile}') from error
-        with tempfile.NamedTemporaryFile(prefix='.codex-',dir=destination.parent,delete=False) as temporary:
-            temporary_path=Path(temporary.name)
-        try:
-            shutil.copyfile(candidate,temporary_path);temporary_path.chmod(0o755);temporary_path.replace(destination)
-        finally:temporary_path.unlink(missing_ok=True)
+        install_runtime(runtime,candidate,destination,version,reuse=candidate==legacy)
         return destination
 
 

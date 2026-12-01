@@ -15,7 +15,10 @@ builds or reuses the matching patched Codex, and restores the launcher.
 The launcher starts Codex directly with the selected account settings.
 Launching a session only checks the cache; builds run through the updater.
 The last installed build remains active while sources are edited or rebuilt.
-Each build applies a fixed source snapshot and is activated only after success.
+Each build applies a fixed source snapshot. The updater activates it only after
+placing the patched CLI and the matching npm runtime, including
+`codex-code-mode-host`, in the same versioned package. Incomplete caches use
+the native CLI until the updater can assemble a complete package.
 Python 3, Git, Rust/Cargo (`rustup`), Node.js 20+, npm and native build tools
 (a C/C++ compiler, CMake and pkg-config) are required for a fresh build.
 The updater installs the Rust toolchain required by the Codex source when needed.
