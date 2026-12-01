@@ -230,6 +230,7 @@ def install(prefix,native):
         atomic_link(HERE.parent/account,prefix/'bin'/account)
     # Keep the old renderer path valid for TUI clients that are still running.
     atomic_link(HERE/'render.py',inline/'render.py')
+    atomic_link(HERE.parent/'config.toml',inline/'defaults.toml')
     atomic_link(Path(__file__).resolve(),inline/'update.py')
     atomic_link(Path(__file__).resolve(),prefix/'bin/codex-update')
     restore_codex(prefix)

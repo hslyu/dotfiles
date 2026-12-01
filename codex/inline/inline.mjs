@@ -63,7 +63,36 @@ export function isInteractiveCommand(args) {
 
 // Managed workspace defaults outrank config.toml; new sessions need explicit
 // overrides. Preserve saved sessions and any model/profile chosen by the user.
-export function defaultModelArgs(args) {
+function latestSol(accountDir, fallback) {
+  const version = slug => /^gpt-(\d+(?:\.\d+)*)-sol$/.exec(slug)?.[1].split('.').map(Number);
+  let best = fallback;
+  let bestVersion = version(best);
+  if (!bestVersion) return best;
+  let models;
+  try {
+    models = JSON.parse(readFileSync(join(accountDir, 'models_cache.json'), 'utf8')).models;
+  } catch {
+    return best;
+  }
+  if (!Array.isArray(models)) return best;
+  for (const model of models) {
+    if (model?.visibility !== 'list' || model.supported_in_api === false) continue;
+    const candidate = version(model.slug);
+    if (!candidate) continue;
+    const difference = Array.from({ length: Math.max(candidate.length, bestVersion.length) },
+      (_, i) => (candidate[i] ?? 0) - (bestVersion[i] ?? 0)).find(value => value !== 0);
+    if (difference > 0) {
+      best = model.slug;
+      bestVersion = candidate;
+    }
+  }
+  return best;
+}
+
+export function defaultModelArgs(args, {
+  accountDir = process.env.CODEX_HOME || join(homedir(), '.codex'),
+  defaultsPath = join(directory, 'defaults.toml'),
+} = {}) {
   if (!isInteractiveCommand(args) && !['exec', 'e'].includes(args[0])) return args;
   if (['exec', 'e'].includes(args[0]) && ['resume', 'fork'].includes(args[1])) return args;
   let selectedModel = false;
@@ -85,17 +114,16 @@ export function defaultModelArgs(args) {
       break;
     }
   }
-  // All account homes link to the same dotfiles config. Read only the root
-  // string defaults needed to override managed workspace defaults on launch.
+  // Use the same defaults for all launchers and look up Sol in the active account's catalog.
   let root = '';
-  try { root = readFileSync(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml'), 'utf8').split(/^\s*\[/m)[0]; } catch {}
+  try { root = readFileSync(defaultsPath, 'utf8').split(/^\s*\[/m)[0]; } catch {}
   const setting = (name, fallback) => {
     const match = root.match(new RegExp(`^\\s*${name}\\s*=\\s*("(?:[^"\\\\]|\\\\.)*")`, 'm'));
     try { return match ? JSON.parse(match[1]) : fallback; } catch { return fallback; }
   };
-  const model = setting('model', 'gpt-6.2-sol');
+  const model = selectedModel ? undefined : latestSol(accountDir, setting('model', 'gpt-6.2-sol'));
   const effort = setting('model_reasoning_effort', 'high');
-  const configuredTier = setting('service_tier', 'priority');
+  const configuredTier = setting('service_tier', 'fast');
   const tier = configuredTier === 'fast' ? 'priority' : configuredTier;
   return [
     ...(!selectedModel ? ['-c', `model=${JSON.stringify(model)}`, '-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
