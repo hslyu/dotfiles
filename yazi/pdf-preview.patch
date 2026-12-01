@@ -261,10 +261,10 @@ index 0108081..6f3c352 100644
  
 diff --git a/yazi-adapter/src/pdf.rs b/yazi-adapter/src/pdf.rs
 new file mode 100644
-index 0000000..415910c
+index 0000000..03ccf45
 --- /dev/null
 +++ b/yazi-adapter/src/pdf.rs
-@@ -0,0 +1,1184 @@
+@@ -0,0 +1,1118 @@
 +mod detail;
 +mod kitty;
 +mod selection;
@@ -290,10 +290,10 @@ index 0000000..415910c
 +	time::timeout,
 +};
 +use yazi_config::YAZI;
-+use yazi_emulator::{Dimension, EMULATOR, TMUX};
++use yazi_emulator::Dimension;
 +
 +use self::{
-+	detail::{DETAIL_JPEG, DETAIL_MAX_SIDE, FIRST_SIDE, Plan, Rendered, Surface},
++	detail::{DETAIL_JPEG, DETAIL_MAX_SIDE, Plan, Rendered, Surface},
 +	kitty::{Canvas, Context},
 +	selection::Highlight,
 +	text::{Bounds, Text},
@@ -305,12 +305,10 @@ index 0000000..415910c
 +const DETAIL_IDLE: Duration = Duration::from_millis(45);
 +const DETAIL_CACHE_SIZE: usize = 2;
 +const FITTED_CACHE_BYTES: usize = 2 * 1024 * 1024;
-+const THUMBNAIL_CACHE_SIZE: usize = 16;
 +const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(90);
 +const WHEEL_REVERSAL_WINDOW: Duration = Duration::from_millis(120);
 +
 +static FITTED_CACHE: Mutex<VecDeque<Arc<Fitted>>> = Mutex::new(VecDeque::new());
-+static THUMBNAILS: Mutex<VecDeque<([u32; 2], Arc<Fitted>)>> = Mutex::new(VecDeque::new());
 +static PRELOAD_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 +static FOCUSED: AtomicBool = AtomicBool::new(true);
 +static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::new()));
@@ -327,6 +325,7 @@ index 0000000..415910c
 +
 +struct Fitted {
 +	key: PathBuf,
++	source: [u32; 2],
 +	plan: Plan,
 +	encoding: PreviewEncoding,
 +	size: [u32; 2],
@@ -337,7 +336,6 @@ index 0000000..415910c
 +enum PreviewEncoding {
 +	Kitty,
 +	Inline,
-+	Draft,
 +}
 +
 +enum PreviewPage<T> {
@@ -356,7 +354,7 @@ index 0000000..415910c
 +			return Ok(PreviewPage::Ready(page));
 +		}
 +
-+		let size = if let Some((size, _)) = cached_thumbnail(&key) {
++		let size = if let Some(size) = Fitted::cached_size(&key) {
 +			size
 +		} else {
 +			match read_page_size(&pdf, index).await? {
@@ -397,41 +395,8 @@ index 0000000..415910c
 +		Ok(PreviewPage::Ready(page))
 +	}
 +
-+	fn cached_fit(&self, plan: Plan, encoding: PreviewEncoding) -> Option<Arc<Fitted>> {
-+		let mut cache = FITTED_CACHE.lock().unwrap();
-+		let index = cache.iter().position(|fitted| {
-+			fitted.key == self.key && fitted.plan == plan && fitted.encoding == encoding
-+		})?;
-+		let fitted = cache.remove(index)?;
-+		cache.push_front(Arc::clone(&fitted));
-+		Some(fitted)
-+	}
-+
-+	async fn first_fit(&self, plan: Plan) -> Result<Arc<Fitted>> {
-+		if let Some(fitted) = self.cached_fit(plan, PreviewEncoding::Kitty) {
-+			return Ok(fitted);
-+		}
-+		if plan.size().into_iter().any(|side| side > FIRST_SIDE)
-+			&& let Ok(fitted) = thumbnail(&self.key, &self.pdf, self.index, self.size).await
-+		{
-+			return Ok(fitted);
-+		}
-+		self.fitted(plan, PreviewEncoding::Kitty).await
-+	}
-+
 +	async fn fitted(&self, plan: Plan, encoding: PreviewEncoding) -> Result<Arc<Fitted>> {
-+		if let Some(fitted) = self.cached_fit(plan, encoding) {
-+			return Ok(fitted);
-+		}
-+		let fitted = Fitted::render(&self.key, &self.pdf, self.index, plan, encoding).await?;
-+		let mut cache = FITTED_CACHE.lock().unwrap();
-+		cache.truncate(1);
-+		cache.retain(|old| {
-+			(old.key != self.key || old.plan != plan || old.encoding != encoding)
-+				&& old.encoded.len() + fitted.encoded.len() <= FITTED_CACHE_BYTES
-+		});
-+		cache.push_front(Arc::clone(&fitted));
-+		Ok(fitted)
++		Fitted::get(&self.key, &self.pdf, self.index, self.size, plan, encoding).await
 +	}
 +
 +	fn detail(&self, plan: Plan) -> Option<Arc<Rendered>> {
@@ -452,57 +417,60 @@ index 0000000..415910c
 +}
 +
 +impl Fitted {
-+	async fn render(
++	fn cached_size(key: &Path) -> Option<[u32; 2]> {
++		FITTED_CACHE.lock().unwrap().iter().find(|fitted| fitted.key == key).map(|fitted| fitted.source)
++	}
++
++	async fn get(
 +		key: &Path,
 +		pdf: &Path,
 +		index: usize,
++		source: [u32; 2],
 +		plan: Plan,
 +		encoding: PreviewEncoding,
 +	) -> Result<Arc<Self>> {
++		let matches =
++			|fitted: &Arc<Self>| fitted.key == key && fitted.plan == plan && fitted.encoding == encoding;
++		{
++			let mut cache = FITTED_CACHE.lock().unwrap();
++			if let Some(index) = cache.iter().position(matches) {
++				let fitted = cache.remove(index).unwrap();
++				cache.push_front(Arc::clone(&fitted));
++				return Ok(fitted);
++			}
++		}
 +		let (encoded, size) = match encoding {
 +			PreviewEncoding::Kitty => {
 +				let Rendered { encoded, size, .. } = plan.render(pdf, index, false).await?;
 +				(encoded, size)
 +			}
 +			PreviewEncoding::Inline => plan.render_jpeg(pdf, index, DETAIL_JPEG).await?,
-+			PreviewEncoding::Draft => plan.render_jpeg(pdf, index, "quality=74").await?,
 +		};
-+		Ok(Arc::new(Self { key: key.to_path_buf(), plan, encoding, size, encoded }))
++		let fitted = Arc::new(Self { key: key.to_path_buf(), source, plan, encoding, size, encoded });
++		let mut cache = FITTED_CACHE.lock().unwrap();
++		cache.retain(|old| !matches(old));
++		cache.truncate(1);
++		cache.retain(|old| old.encoded.len() + fitted.encoded.len() <= FITTED_CACHE_BYTES);
++		cache.push_front(Arc::clone(&fitted));
++		Ok(fitted)
 +	}
 +}
 +
-+fn cached_thumbnail(key: &Path) -> Option<([u32; 2], Arc<Fitted>)> {
-+	let mut cache = THUMBNAILS.lock().unwrap();
-+	let index = cache.iter().position(|(_, fitted)| fitted.key == key)?;
-+	let entry = cache.remove(index)?;
-+	cache.push_front(entry.clone());
-+	Some(entry)
-+}
-+
-+async fn thumbnail(key: &Path, pdf: &Path, index: usize, size: [u32; 2]) -> Result<Arc<Fitted>> {
-+	if let Some((_, fitted)) = cached_thumbnail(key) {
-+		return Ok(fitted);
-+	}
-+	let fitted =
-+		Fitted::render(key, pdf, index, Plan::thumbnail(size), PreviewEncoding::Draft).await?;
-+	if fitted.encoded.len() <= 128 * 1024 {
-+		let mut cache = THUMBNAILS.lock().unwrap();
-+		cache.retain(|(_, old)| old.key != key);
-+		cache.push_front((size, Arc::clone(&fitted)));
-+		cache.truncate(THUMBNAIL_CACHE_SIZE);
-+	}
-+	Ok(fitted)
-+}
-+
-+pub async fn preload(pdf: PathBuf, key: PathBuf) -> Result<()> {
-+	if !EMULATOR.kitty || !TMUX.get() {
++pub async fn preload(pdf: PathBuf, key: PathBuf, area: Rect) -> Result<()> {
++	if area.is_empty() {
 +		return Ok(());
 +	}
 +	let _permit = PRELOAD_WORKER.acquire().await?;
-+	if cached_thumbnail(&key).is_none()
-+		&& let PreviewPage::Ready(size) = read_page_size(&pdf, 0).await?
-+	{
-+		thumbnail(&key, &pdf, 0, size).await?;
++	let Some(ctx) = Context::get(false).await else { return Ok(()) };
++	let source = if let Some(source) = Fitted::cached_size(&key) {
++		source
++	} else {
++		let PreviewPage::Ready(source) = read_page_size(&pdf, 0).await? else { return Ok(()) };
++		source
++	};
++	let viewport = Viewport::new(area, Some(ctx));
++	if let Some(geometry) = Geometry::new(viewport, source, 100, 0.5) {
++		Fitted::get(&key, &pdf, 0, source, Plan::screen(geometry), PreviewEncoding::Kitty).await?;
 +	}
 +	Ok(())
 +}
@@ -738,7 +706,6 @@ index 0000000..415910c
 +struct KittyView {
 +	ctx: Context,
 +	fitted: Arc<Fitted>,
-+	capacity: [u32; 2],
 +}
 +
 +struct Resident {
@@ -773,7 +740,6 @@ index 0000000..415910c
 +	base_canvas: Option<Canvas>,
 +	detail_canvas: Option<Canvas>,
 +	detail_request: Option<DetailRequest>,
-+	fit_request: Option<JoinHandle<()>>,
 +	image_id: u32,
 +	view: Option<View>,
 +	drag_scroll: Option<JoinHandle<()>>,
@@ -794,7 +760,6 @@ index 0000000..415910c
 +			base_canvas: None,
 +			detail_canvas: None,
 +			detail_request: None,
-+			fit_request: None,
 +			image_id: 0x4000_0000
 +				| ((t.subsec_nanos() ^ std::process::id().rotate_left(14)) & 0x2fff_fffe),
 +			view: None,
@@ -914,7 +879,7 @@ index 0000000..415910c
 +	}
 +
 +	fn hide(&mut self, keep_base: bool) -> std::io::Result<()> {
-+		self.begin_preview();
++		self.preview += 1;
 +		self.clear_view();
 +		self.hide_graphics(keep_base)
 +	}
@@ -930,31 +895,6 @@ index 0000000..415910c
 +			}
 +		}
 +		kitty::flush(&out)
-+	}
-+
-+	fn begin_preview(&mut self) -> u64 {
-+		if let Some(task) = self.fit_request.take() {
-+			task.abort();
-+		}
-+		self.preview += 1;
-+		self.preview
-+	}
-+
-+	fn refine_fit(&mut self, page: Arc<Page>, ctx: Context, viewport: Viewport, plan: Plan) {
-+		let preview = self.preview;
-+		self.fit_request = Some(tokio::spawn(async move {
-+			let fitted = page.fitted(plan, PreviewEncoding::Kitty).await;
-+			let mut state = STATE.lock().unwrap();
-+			if state.preview == preview {
-+				state.fit_request = None;
-+				if let Ok(fitted) = fitted
-+					&& let Some((geo, position)) = state.visible_geometry(viewport, &page)
-+				{
-+					let kitty = KittyView { ctx, fitted, capacity: plan.size() };
-+					_ = state.draw_kitty(kitty, page, geo, position);
-+				}
-+			}
-+		}));
 +	}
 +
 +	fn cancel_render(&mut self) {
@@ -1015,10 +955,7 @@ index 0000000..415910c
 +		let (id, crop) = detail_crop
 +			.map_or((self.image_id, geo.fitted_crop(fitted.size)), |crop| (self.image_id + 1, crop));
 +		let result = if same_page {
-+			if self.view.as_ref().is_some_and(|view| view.geometry.zoom != geo.zoom) {
-+				kitty::delete(&mut out, id, false);
-+			}
-+			ctx.place(&mut out, id, geo.area, crop);
++			ctx.replace(&mut out, id, geo.area, crop);
 +			kitty::flush(&out).map_err(Into::into)
 +		} else {
 +			Canvas::publish(
@@ -1027,7 +964,7 @@ index 0000000..415910c
 +				self.image_id,
 +				&fitted.encoded,
 +				fitted.size,
-+				kitty_view.capacity,
++				fitted.size,
 +				&mut out,
 +				(geo.area, crop),
 +			)
@@ -1049,8 +986,7 @@ index 0000000..415910c
 +			self.resident =
 +				Some(Resident { client: ctx.client, key: page.key.clone(), size: fitted.size });
 +		}
-+		if fitted.encoding != PreviewEncoding::Draft
-+			&& let Some(plan) = requested
++		if let Some(plan) = requested
 +			&& (geo.zoom != 100 || page.detail(plan).is_none())
 +		{
 +			self.request_detail(plan, &page);
@@ -1094,7 +1030,7 @@ index 0000000..415910c
 +		{
 +			return;
 +		}
-+		let Some(KittyView { ctx, fitted, .. }) = view.kitty.clone() else { return };
++		let Some(KittyView { ctx, fitted }) = view.kitty.clone() else { return };
 +		let position = self.pan.as_ref().map_or(0.5, |(_, position)| *position);
 +		let Some(next) = Plan::new(geo, position) else { return };
 +		let updated = if next != plan
@@ -1114,7 +1050,7 @@ index 0000000..415910c
 +			self.detail_canvas = None;
 +			let mut cleanup = String::new();
 +			kitty::delete(&mut cleanup, self.image_id + 1, true);
-+			ctx.place(&mut cleanup, self.image_id, geo.area, geo.fitted_crop(fitted.size));
++			ctx.replace(&mut cleanup, self.image_id, geo.area, geo.fitted_crop(fitted.size));
 +			_ = kitty::flush(&cleanup);
 +		}
 +	}
@@ -1182,7 +1118,7 @@ index 0000000..415910c
 +		{
 +			let incoming = if dst == 0 { shared_rows } else { 0 };
 +			let mut out = String::new();
-+			ctx.place(&mut out, id, geo.area, crop);
++			ctx.replace(&mut out, id, geo.area, crop);
 +			patched = canvas.scroll(
 +				ctx,
 +				id,
@@ -1262,8 +1198,12 @@ index 0000000..415910c
 +}
 +
 +pub async fn show(pdf: PathBuf, key: PathBuf, index: usize, area: Rect) -> Result<Option<usize>> {
-+	let preview = STATE.lock().unwrap().begin_preview();
-+	let (page, ctx) = tokio::join!(Page::load(key, pdf, index, preview), Context::get());
++	let preview = {
++		let mut state = STATE.lock().unwrap();
++		state.preview += 1;
++		state.preview
++	};
++	let (page, ctx) = tokio::join!(Page::load(key, pdf, index, preview), Context::get(true));
 +	let page = match page? {
 +		PreviewPage::Ready(page) => page,
 +		PreviewPage::End(pages) => return Ok(Some(pages)),
@@ -1272,19 +1212,13 @@ index 0000000..415910c
 +
 +	if let Some(ctx) = ctx {
 +		let Some(fit) = Geometry::new(viewport, page.size, 100, 0.5) else { return Ok(None) };
-+		let plan = Plan::screen(fit);
-+		let fitted = page.first_fit(plan).await?;
-+		let draft = fitted.encoding == PreviewEncoding::Draft;
++		let fitted = page.fitted(Plan::screen(fit), PreviewEncoding::Kitty).await?;
 +		let mut state = STATE.lock().unwrap();
 +		if state.preview == preview
 +			&& let Some((geo, position)) = state.visible_geometry(viewport, &page)
 +		{
 +			ADAPTOR.get().hide_raster()?;
-+			let kitty = KittyView { ctx, fitted, capacity: plan.size() };
-+			state.draw_kitty(kitty, Arc::clone(&page), geo, position)?;
-+			if draft {
-+				state.refine_fit(page, ctx, viewport, plan);
-+			}
++			state.draw_kitty(KittyView { ctx, fitted }, page, geo, position)?;
 +		}
 +		return Ok(None);
 +	}
@@ -1451,10 +1385,10 @@ index 0000000..415910c
 +}
 diff --git a/yazi-adapter/src/pdf/detail.rs b/yazi-adapter/src/pdf/detail.rs
 new file mode 100644
-index 0000000..e5ec333
+index 0000000..12856b7
 --- /dev/null
 +++ b/yazi-adapter/src/pdf/detail.rs
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,386 @@
 +use std::{io::Cursor, path::Path, process::Stdio, sync::Arc, time::Duration};
 +
 +use anyhow::{Result, ensure};
@@ -1474,11 +1408,10 @@ index 0000000..e5ec333
 +
 +pub(super) const DETAIL_MAX_SIDE: u32 = 1980;
 +pub(super) const DETAIL_JPEG: &str = "quality=92,optimize=y,progressive=y";
-+pub(super) const FIRST_SIDE: u32 = 560;
 +const SCROLL_MAX_HEIGHT: u32 = 5940;
 +const HIGH_MIN_GAIN: f64 = 1.12;
 +const RASTER_LIMIT: u64 = 4_000_000;
-+static SUPERSAMPLE_WORKER: Semaphore = Semaphore::const_new(1);
++static SUPERSAMPLE_WORKER: Semaphore = Semaphore::const_new(2);
 +
 +#[derive(Clone, Copy, Eq, PartialEq)]
 +enum Scale {
@@ -1595,18 +1528,6 @@ index 0000000..e5ec333
 +			size[1],
 +		];
 +		Self { region: geometry.crop, scale: Scale::Screen(scale), slice, page_height: scale[1] }
-+	}
-+
-+	pub fn thumbnail(size: [u32; 2]) -> Self {
-+		let [w, h] = size;
-+		let side = w.max(h).min(FIRST_SIDE);
-+		let scale = size.map(|n| Self::project(n, side, w.max(h)).max(1));
-+		Self {
-+			region: [0, 0, w, h],
-+			scale: Scale::Screen(scale),
-+			slice: [0, 0, scale[0], scale[1]],
-+			page_height: scale[1],
-+		}
 +	}
 +
 +	pub fn size(self) -> [u32; 2] {
@@ -1856,10 +1777,10 @@ index 0000000..e5ec333
 +}
 diff --git a/yazi-adapter/src/pdf/kitty.rs b/yazi-adapter/src/pdf/kitty.rs
 new file mode 100644
-index 0000000..3ce2c28
+index 0000000..41005d3
 --- /dev/null
 +++ b/yazi-adapter/src/pdf/kitty.rs
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,302 @@
 +use std::{
 +	fmt::Write as _,
 +	hash::{DefaultHasher, Hash, Hasher},
@@ -1881,6 +1802,7 @@ index 0000000..3ce2c28
 +
 +static PASSTHROUGH_CHANGED: AtomicBool = AtomicBool::new(false);
 +static CANVAS_SEQUENCE: AtomicU32 = AtomicU32::new(0);
++static PLACEMENT_SEQUENCE: AtomicU32 = AtomicU32::new(1);
 +
 +#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +pub(super) struct Context {
@@ -1892,7 +1814,7 @@ index 0000000..3ce2c28
 +}
 +
 +impl Context {
-+	pub async fn get() -> Option<Self> {
++	pub async fn get(activate: bool) -> Option<Self> {
 +		if !EMULATOR.kitty || !TMUX.get() {
 +			return None;
 +		}
@@ -1950,7 +1872,7 @@ index 0000000..3ce2c28
 +		{
 +			return None;
 +		}
-+		if *passthrough == "on" {
++		if activate && *passthrough == "on" {
 +			let result = timeout(
 +				Duration::from_millis(120),
 +				tmux(&["set", "-p", "-t", &pane, "allow-passthrough", "all"]).status(),
@@ -1990,12 +1912,18 @@ index 0000000..3ce2c28
 +		out.push_str("\x1b8");
 +	}
 +
-+	pub fn place(self, out: &mut String, id: u32, rect: Rect, crop: [u32; 4]) {
++	pub fn replace(self, out: &mut String, id: u32, rect: Rect, crop: [u32; 4]) {
++		delete(out, id, false);
++		self.place(out, id, rect, crop);
++	}
++
++	fn place(self, out: &mut String, id: u32, rect: Rect, crop: [u32; 4]) {
 +		let [x, y, w, h] = crop;
-+		// WezTerm detaches the old placement before reusing the same image ID and slot.
++		// WezTerm's line cache uses placement IDs but cannot see in-place canvas edits.
++		let placement = PLACEMENT_SEQUENCE.fetch_add(1, Ordering::Relaxed).max(1);
 +		let _ = write!(
 +			out,
-+			"\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p=1,x={x},y={y},w={w},h={h},c={},r={},z=-1,C=1,q=2\x1b\\\x1b8",
++			"\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={placement},x={x},y={y},w={w},h={h},c={},r={},z=-1,C=1,q=2\x1b\\\x1b8",
 +			u32::from(rect.y) + u32::from(self.y) + 1,
 +			u32::from(rect.x) + u32::from(self.x) + 1,
 +			rect.width,
@@ -2549,7 +2477,7 @@ index b01d1a7..d96a9e9 100644
  			_ => {}
  		}
 diff --git a/yazi-plugin/src/utils/image.rs b/yazi-plugin/src/utils/image.rs
-index b34f93f..2e7591a 100644
+index b34f93f..62cfdf6 100644
 --- a/yazi-plugin/src/utils/image.rs
 +++ b/yazi-plugin/src/utils/image.rs
 @@ -7,6 +7,36 @@ use yazi_shared::url::{AsUrl, UrlLike};
@@ -2557,10 +2485,10 @@ index b34f93f..2e7591a 100644
  
  impl Utils {
 +	pub(super) fn pdf_preload(lua: &Lua) -> mlua::Result<Function> {
-+		lua.create_async_function(|lua, (pdf, key): (UrlRef, UrlRef)| async move {
++		lua.create_async_function(|lua, (pdf, key, rect): (UrlRef, UrlRef, Rect)| async move {
 +			let pdf = pdf.as_url().unified_path().into_owned();
 +			let key = key.as_url().unified_path().into_owned();
-+			match yazi_adapter::pdf::preload(pdf, key).await {
++			match yazi_adapter::pdf::preload(pdf, key, *rect).await {
 +				Ok(()) => true.into_lua_multi(&lua),
 +				Err(e) => (true, Error::custom(e.to_string())).into_lua_multi(&lua),
 +			}

@@ -202,7 +202,7 @@ function M:preload(job)
 	if ya.pdf_preload then
 		local key = ya.file_cache(job)
 		if key then
-			return ya.pdf_preload(job.file.url, key)
+			return ya.pdf_preload(job.file.url, key, job.area)
 		end
 		return true
 	end
