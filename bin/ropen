@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -192,14 +193,39 @@ def transfer_command(port, identity, program='ssh'):
 
 OPEN_SCRIPT = r'''
 set -eu
-destination="$HOME/Downloads"
-if [ "$ROPEN_MKDIR" = 1 ]; then mkdir -p "$destination"; fi
-[ -d "$destination" ] || { echo "ropen: no Downloads directory" >&2; exit 1; }
+umask 077
+platform=$(uname -s)
+if [ "$ROPEN_OPEN" = 0 ]; then
+    destination="$HOME/Downloads"
+    if [ "$ROPEN_MKDIR" = 1 ]; then mkdir -p "$destination"; fi
+    [ -d "$destination" ] || { echo "ropen: no Downloads directory" >&2; exit 1; }
+else
+    if [ "$platform" = Darwin ]; then
+        cache="$HOME/Library/Caches/ropen"
+    else
+        cache="${XDG_CACHE_HOME:-$HOME/.cache}/ropen"
+    fi
+    if [ "$ROPEN_MKDIR" = 1 ]; then mkdir -p "$cache"; fi
+    [ -d "$cache" ] || { echo "ropen: no cache directory" >&2; exit 1; }
+    # Only our marked entries expire; keep the root and unrelated files intact.
+    find "$cache" -type d ! -path "$cache" -prune -mtime +6 -exec sh -c '
+        for entry do
+            if [ -f "$entry/.ropen-cache" ]; then rm -rf -- "$entry"; fi
+        done
+    ' sh {} +
+    destination="$cache/$ROPEN_CACHE_KEY"
+    mkdir -p "$destination"
+    touch "$destination/.ropen-cache"
+fi
 file="$destination/$ROPEN_BASE"
-cat > "$file"
+temporary=$(mktemp "$destination/.ropen-transfer.XXXXXX")
+trap 'rm -f -- "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$temporary"
+mv -f -- "$temporary" "$file"
 if [ "$ROPEN_OPEN" = 0 ]; then
     printf 'saved %s\n' "$file"
-elif [ "$(uname -s)" = Darwin ]; then
+elif [ "$platform" = Darwin ]; then
     open "$file"
     printf 'requested open %s\n' "$file"
 else
@@ -229,7 +255,10 @@ def open_file(args):
     path = Path(args.file).resolve()
     if not path.is_file():
         die('file not found or not a regular file: ' + args.file)
-    env = dict(ROPEN_BASE=path.name, ROPEN_MKDIR=str(int(not args.no_mkdir)),
+    identity = socket.gethostname() + '\0' + str(path)
+    cache_key = hashlib.sha256(identity.encode()).hexdigest()[:24]
+    env = dict(ROPEN_BASE=path.name, ROPEN_CACHE_KEY=cache_key,
+               ROPEN_MKDIR=str(int(not args.no_mkdir)),
                ROPEN_OPEN=str(int(not args.no_open)))
     command = ' '.join(k + '=' + shlex.quote(v) for k, v in env.items())
     command += ' sh -c ' + shlex.quote(OPEN_SCRIPT)
@@ -337,7 +366,7 @@ def main():
             die('login does not accept arguments')
         login()
         return
-    parser = argparse.ArgumentParser(description='Copy a remote file to the connected local computer; reverse ports are allocated automatically.',
+    parser = argparse.ArgumentParser(description='Open a remote file from a local cache, or save to Downloads with -n; reverse ports are allocated automatically.',
                                     epilog='Other commands: ropen ssh [SSH_OPTIONS] DESTINATION; ropen login; ropen reset [--dry-run]. '
                                     'Overrides: ROPEN_USER, ROPEN_CONTROL; ROPEN_PORT/ROPEN_HOST for a manual tunnel.')
     parser.add_argument('--no-mkdir', action='store_true')

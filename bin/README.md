@@ -2,8 +2,17 @@
 
 ## ropen
 
-`ropen` copies a remote file into the connected local computer's `~/Downloads`
-and opens it with macOS `open` or Linux `xdg-open`. Use `-n` to copy only.
+`ropen` copies a remote file into the connected local computer's cache and opens
+it with macOS `open` or Linux `xdg-open`. Opening files no longer fills Downloads.
+Use `-n` to save a permanent copy to `~/Downloads` without opening it.
+
+On macOS, previews live in `~/Library/Caches/ropen`; on Linux they use
+`${XDG_CACHE_HOME:-~/.cache}/ropen`. Each source host and absolute file path gets
+its own directory, so two projects' `main.pdf` files do not overwrite each other.
+Reopening the same source replaces its cached copy atomically. Cache entries
+unused for seven days are removed the next time `ropen` opens a file.
+These are disposable local copies: edits in the opened app are not uploaded to
+the server, and reopening replaces local changes. Existing Downloads are kept.
 
 ### Connect normally, transfer without managing ports
 
@@ -76,7 +85,7 @@ ropen login
 
 This installs the server's public key in the connected client's authorized_keys.
 If client and server usernames differ, set `ROPEN_USER=local_username`.
-`--no-mkdir` requires the client's Downloads directory to exist. Explicit
+`--no-mkdir` requires the client's cache root (or Downloads with `-n`) to exist. Explicit
 `ROPEN_PORT` and optional `ROPEN_HOST` remain available for manual tunnels, but
 there is no default TCP port. Local host keys are remembered in
 `~/.ssh/ropen_known_hosts` under an identity independent of the temporary port.
