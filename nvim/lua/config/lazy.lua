@@ -267,6 +267,10 @@ return {
           --- Without this, lualine will flicker when matching offscreen
           --- Maybe it happens when cmdheight is set to 0
           vim.g.matchup_matchparen_offscreen = { method = "popup" }
+          -- Tree-sitter match queries are expensive on large buffers. Refresh
+          -- after cursor movement settles, and leave typing uninterrupted.
+          vim.g.matchup_matchparen_deferred = 1
+          vim.g.matchup_matchparen_nomode = "iR"
         end,
       },
       {
@@ -675,8 +679,8 @@ return {
         cs = { "csharpier" },
         toml = { "taplo" },
       },
-      -- Set up format-on-save
-      format_on_save = { timeout_ms = 2000, lsp_fallback = true },
+      -- Let editing continue while the formatter runs after a write.
+      format_after_save = { timeout_ms = 2000, lsp_format = "fallback" },
       -- Customize formatters
       formatters = {
         shfmt = {

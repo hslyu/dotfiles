@@ -132,7 +132,7 @@ M.setup = function()
       text = text,
       texthl = texthl,
     },
-    update_in_insert = true,
+    update_in_insert = false,
     underline = true,
     -- This will cover the DAP breakpoints
     -- severity_sort = true,
