@@ -261,10 +261,10 @@ index 0108081..6f3c352 100644
  
 diff --git a/yazi-adapter/src/pdf.rs b/yazi-adapter/src/pdf.rs
 new file mode 100644
-index 0000000..8f4e30f
+index 0000000..0f4a431
 --- /dev/null
 +++ b/yazi-adapter/src/pdf.rs
-@@ -0,0 +1,1060 @@
+@@ -0,0 +1,1062 @@
 +mod detail;
 +mod kitty;
 +mod selection;
@@ -895,11 +895,11 @@ index 0000000..8f4e30f
 +
 +		let (id, crop) = detail_crop
 +			.map_or((self.image_id, geo.fitted_crop(fitted.size)), |crop| (self.image_id + 1, crop));
-+		if self.view.as_ref().is_some_and(|view| view.geometry.zoom != geo.zoom) {
-+			kitty::delete(&mut out, id, false);
-+		}
-+		ctx.place(&mut out, id, geo.area, crop);
 +		let result = if same_page {
++			if self.view.as_ref().is_some_and(|view| view.geometry.zoom != geo.zoom) {
++				kitty::delete(&mut out, id, false);
++			}
++			ctx.place(&mut out, id, geo.area, crop);
 +			kitty::flush(&out).map_err(Into::into)
 +		} else {
 +			Canvas::publish(
@@ -909,7 +909,8 @@ index 0000000..8f4e30f
 +				&fitted.encoded,
 +				fitted.size,
 +				fitted.size,
-+				&out,
++				&mut out,
++				(geo.area, crop),
 +			)
 +		};
 +		if let Err(err) = result {
@@ -1009,7 +1010,6 @@ index 0000000..8f4e30f
 +		let id = self.image_id + 1;
 +		let mut out = String::new();
 +		kitty::delete(&mut out, self.image_id, false);
-+		ctx.place(&mut out, id, geo.area, crop);
 +		Canvas::publish(
 +			&mut self.detail_canvas,
 +			ctx,
@@ -1017,7 +1017,8 @@ index 0000000..8f4e30f
 +			&raster.encoded,
 +			raster.size,
 +			Self::detail_capacity(geo, raster.size),
-+			&out,
++			&mut out,
++			(geo.area, crop),
 +		)?;
 +		self.detail = Some(Detail { plan, size: raster.size, surface: raster.surface.clone() });
 +		Ok(())
@@ -1047,8 +1048,6 @@ index 0000000..8f4e30f
 +		let Some(crop) = plan.crop(geo, size) else { return Ok(false) };
 +		let id = self.image_id + 1;
 +		let ctx = kitty_view.ctx;
-+		let mut out = String::new();
-+		ctx.place(&mut out, id, geo.area, crop);
 +		let top = plan.top().max(detail.plan.top());
 +		let bottom = (plan.top() + size[1]).min(detail.plan.top() + detail.size[1]);
 +		let shared_rows = bottom.saturating_sub(top);
@@ -1062,6 +1061,8 @@ index 0000000..8f4e30f
 +			&& let Ok(strip) = surface.strip(plan, if dst == 0 { shared_rows } else { 0 }, rows)
 +		{
 +			let incoming = if dst == 0 { shared_rows } else { 0 };
++			let mut out = String::new();
++			ctx.place(&mut out, id, geo.area, crop);
 +			patched = canvas.scroll(
 +				ctx,
 +				id,
@@ -1080,7 +1081,8 @@ index 0000000..8f4e30f
 +				&encoded,
 +				size,
 +				Self::detail_capacity(geo, size),
-+				&out,
++				&mut String::new(),
++				(geo.area, crop),
 +			)?;
 +		}
 +		let detail = self.detail.as_mut().unwrap();
@@ -1718,10 +1720,10 @@ index 0000000..f2197eb
 +}
 diff --git a/yazi-adapter/src/pdf/kitty.rs b/yazi-adapter/src/pdf/kitty.rs
 new file mode 100644
-index 0000000..b9e1d0d
+index 0000000..850f91c
 --- /dev/null
 +++ b/yazi-adapter/src/pdf/kitty.rs
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,284 @@
 +use std::{
 +	fmt::Write as _,
 +	hash::{DefaultHasher, Hash, Hasher},
@@ -1872,11 +1874,15 @@ index 0000000..b9e1d0d
 +		encoded: &[u8],
 +		size: [u32; 2],
 +		capacity: [u32; 2],
-+		after: &str,
++		out: &mut String,
++		(rect, crop): (Rect, [u32; 4]),
 +	) -> anyhow::Result<()> {
++		// Retire the old placements before updating the canvas, then place the replacement.
++		delete(out, id, false);
 +		if !Self::fits_frame(ctx, encoded) {
 +			*slot = None;
-+			return Ok(present(Some((id, encoded)), after)?);
++			ctx.place(out, id, rect, crop);
++			return Ok(present(Some((id, encoded)), out)?);
 +		}
 +
 +		let mut seed = None;
@@ -1893,10 +1899,9 @@ index 0000000..b9e1d0d
 +			*slot = Some(Self { client: ctx.client, size: [w, h] });
 +		}
 +
-+		let mut out = String::new();
-+		Self::frame(&mut out, id, 0, encoded);
-+		out.push_str(after);
-+		Ok(present(seed.as_deref().map(|png| (id, png)), &out)?)
++		Self::frame(out, id, 0, encoded);
++		ctx.place(out, id, rect, crop);
++		Ok(present(seed.as_deref().map(|png| (id, png)), out)?)
 +	}
 +
 +	fn fits_frame(ctx: Context, encoded: &[u8]) -> bool {
