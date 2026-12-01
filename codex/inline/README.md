@@ -15,7 +15,9 @@ builds or reuses the matching patched Codex, and restores the launcher.
 The launcher starts Codex directly with the selected account settings.
 New sessions in `codex`, `codex1`, and `codex2` use the latest available Sol
 from each account's cached model list with high reasoning and Fast mode.
-The shared `../config.toml` supplies the baseline when the model cache is empty.
+The launcher reads `../defaults.toml` for the reasoning and service tier and
+uses its model when the account catalog has no newer Sol. This file is shared
+across hosts. Account config files hold local settings such as trusted paths.
 Explicit command-line settings and resumed sessions keep their own choices.
 Launching a session only checks the cache; builds run through the updater.
 The last installed build remains active while sources are edited or rebuilt.
