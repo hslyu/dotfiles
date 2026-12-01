@@ -77,13 +77,14 @@ class RscpTests(unittest.TestCase):
             fake_ssh.chmod(0o700)
             destination = root / 'destination with spaces'
             destination.mkdir()
-            source = root / 'Screenshot From 2026-11-24 22-35-24.png'
+            source = root / 'Screenshot 2026-12-01 at 2.47.40\u202fPM.png'
             source.write_bytes(b'screenshot contents\x00\xff')
             path = str(source)
             shell_spellings = [
                 shlex.quote(path),
                 '"' + path + '"',
                 path.replace(' ', '\\ '),
+                shlex.quote(path.replace(' ', '\\ ')),
                 shlex.quote(shlex.quote(path)),
                 shlex.quote('"' + path + '"'),
             ]
@@ -94,10 +95,15 @@ class RscpTests(unittest.TestCase):
             for name in ["a 'single' and \"double\" quote.png",
                          'literal * ? [x].png',
                          '$(touch INJECTED); touch INJECTED; #.png',
-                         'back\\slash.png', '한글 파일.png', '-leading dash.png']:
+                         'back\\slash.png', r'two\\ space.png',
+                         '한글 파일.png', '-leading dash.png']:
                 special = root / name
                 special.write_bytes(source.read_bytes())
                 arguments.append((str(special), name))
+
+            literal_backslash = root / 'literal\\ space.png'
+            literal_backslash.write_bytes(source.read_bytes())
+            arguments.append((shlex.quote(str(literal_backslash)), literal_backslash.name))
 
             for argument, expected_name in arguments:
                 with self.subTest(argument=argument):

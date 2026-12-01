@@ -123,11 +123,12 @@ rscp '/home/hslyu/Pictures/Screenshots/Screenshot From 2026-11-24 22-35-24.png' 
 ```
 
 Single quotes, double quotes and escaped spaces all work with normal shell
-syntax. `rscp` quotes the source for the connected computer automatically;
-the extra quote layer used by older versions (such as `rscp "'~/my folder'" .`)
-is also accepted. One complete outer quote layer remaining in the argument is
-treated as shell quoting. Quotes inside filenames are preserved. Source paths
-are literal, so wildcard characters are not expanded. Transfers use SCP mode
+syntax. Paths pasted with a single backslash before each space also work inside
+quotes, as in `rscp '~/Pictures/my\ screenshot.png' a.png`. For a filename
+that contains a literal backslash before a space, use an extra quote layer,
+as in `rscp "'~/Pictures/my\ screenshot.png'" a.png`. `rscp` also accepts that
+extra quote layer for older commands and preserves quotes embedded in filenames.
+Wildcard characters are treated literally. Transfers use SCP mode
 (`scp -O`) for consistent quoting across OpenSSH versions; newline characters
 in source paths are not supported.
 

@@ -13,13 +13,17 @@ import sys
 def quote_remote_path(path):
     # Accept the extra shell-quoting layer previously needed for legacy scp.
     # Leave quotes embedded in ordinary filenames untouched.
+    words = []
     if len(path) >= 2 and path[0] in "\"'" and path[-1] == path[0]:
         try:
             words = shlex.split(path)
         except ValueError:
-            words = []
-        if len(words) == 1:
-            path = words[0]
+            pass
+    if len(words) == 1:
+        path = words[0]
+    else:
+        # Shell-escaped spaces can survive inside an outer shell quote.
+        path = re.sub(r'(?<!\\)\\ ', ' ', path)
     if not path:
         raise RuntimeError('source path must not be empty')
     if '\n' in path:
