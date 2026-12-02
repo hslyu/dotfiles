@@ -37,20 +37,20 @@ pub(crate) fn defer_focus_frame() -> bool {
         })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
     Cells { left: u16, top: u16 },
     Pixels([u32; 4]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PlacementKind {
     Transcript,
     Viewport,
     Fragment,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Placement {
     key: String,
     area: Rect,
