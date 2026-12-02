@@ -54,6 +54,8 @@ Esc closes the preview. Zoom persists between pages; each page starts at the top
 WezTerm is detected by a terminal identity and graphics probe even if SSH/tmux
 reports `xterm-256color`. Fixed viewports keep the current image visible while
 the replacement uploads, then show the new image before deleting the old one.
+Menus and dialogs cover only the part of the preview they overlap. Closing an
+overlay restores the same page, zoom and pan.
 The viewer reads through the existing workspace file RPC and renders at the
 original 2200-pixel preview resolution using quality-90 JPEGs. It passes these
 directly to the graphics cache, avoiding PNG compression and conversion during

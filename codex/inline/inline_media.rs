@@ -37,22 +37,72 @@ pub(crate) fn defer_focus_frame() -> bool {
         })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Cells { left: u16, top: u16 },
+    Pixels([u32; 4]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacementKind {
+    Transcript,
+    Viewport,
+    Fragment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Placement {
     key: String,
-    x: u16,
-    y: u16,
-    top: u16,
-    rows: u16,
-    cols: u16,
-    viewport: bool,
-    source_rect: Option<[u32; 4]>,
+    area: Rect,
+    source: Source,
+    kind: PlacementKind,
 }
+
 impl Placement {
     pub(crate) fn area(&self) -> Rect {
-        Rect::new(self.x, self.y, self.cols, self.rows)
+        self.area
+    }
+
+    fn can_replace(&self, next: &Self) -> bool {
+        if self.kind == PlacementKind::Transcript || next.kind == PlacementKind::Transcript {
+            return false;
+        }
+        self.area == next.area
+            || (self.kind == PlacementKind::Viewport
+                && next.kind == PlacementKind::Viewport
+                && self.key == next.key
+                && matches!((self.source, next.source), (Source::Pixels(_), Source::Pixels(_))))
+    }
+
+    fn fragment(&self, area: Rect) -> Self {
+        let dx = area.x - self.area.x;
+        let dy = area.y - self.area.y;
+        let source = match self.source {
+            Source::Cells { left, top } => Source::Cells {
+                left: left + dx,
+                top: top + dy,
+            },
+            Source::Pixels([x, y, width, height]) => {
+                let (dx, width) = pixel_span(width, dx, area.width, self.area.width);
+                let (dy, height) = pixel_span(height, dy, area.height, self.area.height);
+                Source::Pixels([x + dx, y + dy, width, height])
+            }
+        };
+        Self {
+            key: self.key.clone(),
+            area,
+            source,
+            kind: PlacementKind::Fragment,
+        }
     }
 }
+
+fn pixel_span(pixels: u32, offset: u16, count: u16, cells: u16) -> (u32, u32) {
+    let boundary = |cell| (u64::from(pixels) * u64::from(cell) / u64::from(cells)) as u32;
+    let start = boundary(offset);
+    (start, (boundary(offset + count) - start).max(1))
+}
+
 static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn set_active(active: bool) {
     ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
@@ -152,16 +202,50 @@ pub(crate) fn pdf_geometry() -> Option<(CellSize, bool)> {
     Some((geometry.cell?, geometry.cached()))
 }
 
-pub(crate) fn place_viewport(
-    buf: &mut Buffer,
-    area: Rect,
-    key: &str,
-    [x, y, width, height]: [u32; 4],
-) {
-    buf[(area.x, area.y)].set_symbol(&format!(
-        "\u{e002}{key}:{}:{}:{x}:{y}:{width}:{height}",
-        area.width, area.height,
-    ));
+pub(crate) fn viewport(area: Rect, key: &str, source_rect: Option<[u32; 4]>) -> Placement {
+    Placement {
+        key: key.to_owned(),
+        area,
+        source: source_rect.map_or(Source::Cells { left: 0, top: 0 }, Source::Pixels),
+        kind: PlacementKind::Viewport,
+    }
+}
+
+pub(crate) fn clip_viewports(viewports: &mut Vec<Placement>, overlay: Rect) {
+    if !viewports.iter().any(|view| view.area().intersects(overlay)) {
+        return;
+    }
+    for view in std::mem::take(viewports) {
+        let area = view.area();
+        let covered = area.intersection(overlay);
+        if covered.is_empty() {
+            viewports.push(view);
+            continue;
+        }
+        // Each fragment keeps the source pixels at its original screen position.
+        let visible = [
+            Rect::new(area.x, area.y, area.width, covered.y - area.y),
+            Rect::new(
+                area.x,
+                covered.bottom(),
+                area.width,
+                area.bottom() - covered.bottom(),
+            ),
+            Rect::new(area.x, covered.y, covered.x - area.x, covered.height),
+            Rect::new(
+                covered.right(),
+                covered.y,
+                area.right() - covered.right(),
+                covered.height,
+            ),
+        ];
+        viewports.extend(
+            visible
+                .into_iter()
+                .filter(|rect| !rect.is_empty())
+                .map(|rect| view.fragment(rect)),
+        );
+    }
 }
 
 pub(crate) fn media_markers(media: &Media) -> String {
@@ -171,12 +255,6 @@ pub(crate) fn media_markers(media: &Media) -> String {
         .join("\n")
 }
 
-pub(crate) fn viewport_markers(media: &Media) -> String {
-    (0..media.rows)
-        .map(|row| format!("\u{e000}{}:{row:02}:{}:v\u{e001}", media.key, media.cols))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 pub(crate) fn prepare(buffer: &mut Buffer) -> Vec<Placement> {
     if helper().is_none() {
         return Vec::new();
@@ -202,38 +280,6 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
     let area = buffer.area;
     let mut result: Vec<Placement> = Vec::new();
     for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut buffer[(x, y)];
-            if let Some(marker) = cell.symbol().strip_prefix('\u{e002}') {
-                let mut fields = marker.split(':');
-                if let (Some(key), Some([cols, rows, left, top, width, height])) = (
-                    fields.next(),
-                    fields
-                        .map(str::parse::<u32>)
-                        .collect::<Result<Vec<_>, _>>()
-                        .ok()
-                        .and_then(|values| <[u32; 6]>::try_from(values).ok()),
-                ) && key.len() == 16
-                    && key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    && (1..=u32::from(area.right() - x).min(240)).contains(&cols)
-                    && (1..=u32::from(area.bottom() - y).min(30)).contains(&rows)
-                    && width > 0
-                    && height > 0
-                {
-                    result.push(Placement {
-                        key: key.to_owned(),
-                        x,
-                        y,
-                        top: 0,
-                        rows: rows as u16,
-                        cols: cols as u16,
-                        viewport: true,
-                        source_rect: Some([left, top, width, height]),
-                    });
-                }
-                cell.reset();
-            }
-        }
         let text: String = (area.left()..area.right())
             .map(|x| buffer[(x, y)].symbol())
             .collect();
@@ -246,8 +292,7 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
         let parts: Vec<_> = text[start + '\u{e000}'.len_utf8()..end]
             .split(':')
             .collect();
-        if !matches!(parts.len(), 3 | 4)
-            || (parts.len() == 4 && parts[3] != "v")
+        if parts.len() != 3
             || parts[0].len() != 16
             || !parts[0].bytes().all(|c| c.is_ascii_hexdigit())
         {
@@ -270,31 +315,67 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
             // cells have no visible meaning and must not erase its pixels.
             buffer[(col, y)].reset();
         }
-        if let Some(previous) = result.iter_mut().rev().find(|previous| {
-            previous.source_rect.is_none()
-                && previous.key == parts[0]
-                && previous.x == x
-                && previous.y + previous.rows == y
-                && previous.top + previous.rows == top
-                && previous.cols == cols.min(area.right() - x)
-                && previous.viewport == (parts.len() == 4)
+        let width = cols.min(area.right() - x);
+        if let Some(previous) = result.last_mut().filter(|previous| {
+            previous.key == parts[0]
+                && previous.area.x == x
+                && previous.area.bottom() == y
+                && previous.area.width == width
+                && matches!(
+                    previous.source,
+                    Source::Cells { left: 0, top: first } if first + previous.area.height == top
+                )
         }) {
-            previous.rows += 1;
+            previous.area.height += 1;
         } else {
             result.push(Placement {
                 key: parts[0].to_string(),
-                x,
-                y,
-                top,
-                rows: 1,
-                cols: cols.min(area.right() - x),
-                viewport: parts.len() == 4,
-                source_rect: None,
+                area: Rect::new(x, y, width, 1),
+                source: Source::Cells { left: 0, top },
+                kind: PlacementKind::Transcript,
             });
         }
     }
     result
 }
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+
+    #[test]
+    fn popup_crops_only_the_covered_cells_and_keeps_the_original_source_offsets() {
+        let area = Rect::new(20, 2, 15, 12);
+        let overlay = Rect::new(23, 6, 8, 5);
+        let key = "0123456789abcdef";
+        let unrelated = viewport(Rect::new(0, 2, 10, 6), key, None);
+
+        for source in [None, Some([60, 50, 150, 120])] {
+            let mut placements = vec![viewport(area, key, source), unrelated.clone()];
+            clip_viewports(&mut placements, overlay);
+
+            let expected = [
+                (Rect::new(20, 2, 15, 4), [0, 0], [60, 50, 150, 40]),
+                (Rect::new(20, 11, 15, 3), [0, 9], [60, 140, 150, 30]),
+                (Rect::new(20, 6, 3, 5), [0, 4], [60, 90, 30, 50]),
+                (Rect::new(31, 6, 4, 5), [11, 4], [170, 90, 40, 50]),
+            ];
+            assert_eq!(placements.len(), 5);
+            for (placement, (area, [left, top], crop)) in placements.iter().zip(expected) {
+                assert_eq!(placement.area(), area);
+                assert_eq!(
+                    placement.source,
+                    source.map_or(Source::Cells { left, top }, |_| Source::Pixels(crop)),
+                );
+                assert_eq!(placement.kind, PlacementKind::Fragment);
+            }
+            assert_eq!(placements[4], unrelated);
+            clip_viewports(&mut placements, area);
+            assert_eq!(placements, [unrelated.clone()]);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Geometry {
     cell: Option<CellSize>,
@@ -537,9 +618,7 @@ impl<K: Eq + Hash + Clone, V: ?Sized> BudgetCache<K, V> {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PacketKey {
     media: String,
-    top: u16,
-    rows: u16,
-    cols: u16,
+    cells: Rect,
     geometry: Geometry,
 }
 struct Painter {
@@ -558,14 +637,13 @@ impl Default for Painter {
 }
 impl Painter {
     fn packet(&mut self, cache: &Path, p: &Placement, geometry: Geometry) -> Option<Arc<[u8]>> {
-        if p.source_rect.is_some() {
+        let Source::Cells { left, top } = p.source else {
             return None;
-        }
+        };
+        let cells = Rect::new(left, top, p.area.width, p.area.height);
         let key = PacketKey {
             media: p.key.clone(),
-            top: p.top,
-            rows: p.rows,
-            cols: p.cols,
+            cells,
             geometry,
         };
         if let Some(packet) = self.packets.get(&key) {
@@ -581,7 +659,9 @@ impl Painter {
                 .insert(raster_key, Arc::clone(&raster), raster.bytes());
             raster
         };
-        let packet: Arc<[u8]> = raster.slice(p.top, p.rows, p.cols, geometry.tmux)?.into();
+        let packet: Arc<[u8]> = raster
+            .slice(cells.x, cells.y, cells.width, cells.height, geometry.tmux)?
+            .into();
         self.packets.insert(key, Arc::clone(&packet), packet.len());
         Some(packet)
     }
@@ -663,21 +743,18 @@ pub(crate) fn rows_changed(before: &Buffer, after: &Buffer, media: &[Placement])
     if before.area != after.area {
         return true;
     }
-    media.iter().any(|p| {
-        (p.y..p.y + p.rows).any(|y| (p.x..p.x + p.cols).any(|x| before[(x, y)] != after[(x, y)]))
-    })
+    media
+        .iter()
+        .any(|placement| placement.area.positions().any(|pos| before[pos] != after[pos]))
 }
 // Clear only old pixels outside the next successfully prepared image areas.
 // New SIXEL is sent first, so tmux already owns the replacement when these
 // exposed strips remove its old image entry and request a pane redraw.
 pub(crate) fn dirty_exposed(buffer: &mut Buffer, previous: &[Placement], next: &[Placement]) {
     for p in previous {
-        let area = p.area().intersection(buffer.area);
-        for y in area.top()..area.bottom() {
-            for x in area.left()..area.right() {
-                if !next.iter().any(|p| p.area().contains((x, y).into())) {
-                    buffer[(x, y)].set_diff_option(CellDiffOption::AlwaysUpdate);
-                }
+        for position in p.area.intersection(buffer.area).positions() {
+            if !next.iter().any(|p| p.area.contains(position)) {
+                buffer[position].set_diff_option(CellDiffOption::AlwaysUpdate);
             }
         }
     }
@@ -756,10 +833,10 @@ pub(crate) fn paint_prepared(
                 write!(
                     writer,
                     "\x1b7\x1b[{};{}H \x1b[{};{}H",
-                    p.y + 1,
-                    p.x + 1,
-                    p.y + 1,
-                    p.x + 1
+                    p.area.y + 1,
+                    p.area.x + 1,
+                    p.area.y + 1,
+                    p.area.x + 1
                 )?;
                 writer.write_all(packet)?;
                 writer.write_all(b"\x1b8")?;

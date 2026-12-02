@@ -1,5 +1,5 @@
 //! Client-side image storage. Only placement commands cross SSH on warm frames.
-use super::{Media, Placement};
+use super::{Media, Placement, Source, pixel_span};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -27,6 +27,8 @@ pub(super) struct Context {
 #[cfg(test)]
 mod viewport_tests {
     use super::*;
+    use crate::inline_media::{PlacementKind, clip_viewports, viewport};
+    use ratatui::layout::Rect;
 
     fn context() -> Context {
         Context {
@@ -63,16 +65,7 @@ mod viewport_tests {
         let dir = tempfile::tempdir().unwrap();
         asset(dir.path(), "1111111111111111", [255, 0, 0]);
         asset(dir.path(), "2222222222222222", [0, 0, 255]);
-        let first = Placement {
-            key: "1111111111111111".into(),
-            x: 0,
-            y: 1,
-            top: 0,
-            rows: 1,
-            cols: 2,
-            viewport: true,
-            source_rect: None,
-        };
+        let first = viewport(Rect::new(0, 1, 2, 1), "1111111111111111", None);
         let next = Placement {
             key: "2222222222222222".into(),
             ..first.clone()
@@ -90,7 +83,7 @@ mod viewport_tests {
         let delete = wire.find("a=d,").unwrap();
         assert!(upload < place && place < delete, "{wire}");
         let moved = Placement {
-            x: 1,
+            area: Rect::new(1, 1, 2, 1),
             ..next.clone()
         };
         assert!(
@@ -98,7 +91,7 @@ mod viewport_tests {
             "moving layouts still retire before text moves"
         );
         let normal = Placement {
-            viewport: false,
+            kind: PlacementKind::Transcript,
             ..next
         };
         assert!(!cache.retire(context(), &[normal]).is_empty());
@@ -108,21 +101,8 @@ mod viewport_tests {
     fn zoom_updates_the_cached_source_crop_without_an_upload() {
         let dir = tempfile::tempdir().unwrap();
         asset(dir.path(), "1111111111111111", [255, 0, 0]);
-        let first = Placement {
-            key: "1111111111111111".into(),
-            x: 0,
-            y: 1,
-            top: 0,
-            rows: 1,
-            cols: 2,
-            viewport: true,
-            source_rect: Some([0, 0, 16, 16]),
-        };
-        let next = Placement {
-            source_rect: Some([4, 2, 8, 12]),
-            cols: 4,
-            ..first.clone()
-        };
+        let first = viewport(Rect::new(0, 1, 2, 1), "1111111111111111", Some([0, 0, 16, 16]));
+        let next = viewport(Rect::new(0, 1, 4, 1), &first.key, Some([4, 2, 8, 12]));
         let mut cache = Cache::default();
         let (_, initial) = cache.frame(dir.path(), &[first], context());
         assert!(String::from_utf8_lossy(&initial).contains("a=t,"));
@@ -136,6 +116,27 @@ mod viewport_tests {
         assert_eq!(painted.len(), 1);
         assert!(wire.contains("x=4,y=2,w=8,h=12,c=4,r=1"));
         assert!(!wire.contains("a=t,") && !wire.contains("a=d,"));
+    }
+
+    #[test]
+    fn popup_retires_the_original_placement_and_reuses_the_cached_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "1111111111111111";
+        asset(dir.path(), key, [255, 0, 0]);
+        let original = viewport(Rect::new(0, 1, 4, 2), key, Some([0, 0, 16, 16]));
+        let mut cache = Cache::default();
+        cache.frame(dir.path(), std::slice::from_ref(&original), context());
+
+        let mut clipped = vec![original.clone()];
+        clip_viewports(&mut clipped, Rect::new(1, 0, 2, 4));
+        assert!(!cache.retire(context(), &clipped).is_empty());
+        let (painted, wire) = cache.frame(dir.path(), &clipped, context());
+        let wire = String::from_utf8(wire).unwrap();
+        assert_eq!(painted, clipped);
+        assert!(wire.contains("x=0,y=0,w=4,h=16,c=1,r=2"));
+        assert!(wire.contains("x=12,y=0,w=4,h=16,c=1,r=2"));
+        assert!(!wire.contains("a=t,"));
+        assert!(!cache.retire(context(), &[original]).is_empty());
     }
 
     #[test]
@@ -428,14 +429,45 @@ struct Asset {
     size: [u32; 2],
     direct: bool,
 }
+impl Asset {
+    fn crop(&self, placement: &Placement) -> Option<[u32; 4]> {
+        let cols = placement.area.width;
+        let rows = placement.area.height;
+        let [width, height] = self.size;
+        let meta = &self.meta;
+        match placement.source {
+            Source::Pixels([x, y, w, h]) => {
+                (x.checked_add(w)? <= width && y.checked_add(h)? <= height).then_some([x, y, w, h])
+            }
+            Source::Cells { left, top } => {
+                if left + cols > meta.cols || top + rows > meta.rows {
+                    return None;
+                }
+                if self.direct {
+                    let (x, w) = pixel_span(width, left, cols, meta.cols);
+                    let (y, h) = pixel_span(height, top, rows, meta.rows);
+                    Some([x, y, w, h])
+                } else {
+                    let [cw, ch] = meta.cell.map(u32::from);
+                    Some([
+                        u32::from(left) * cw,
+                        u32::from(top) * ch,
+                        u32::from(cols) * cw,
+                        u32::from(rows) * ch,
+                    ])
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Cache {
     client: u64,
     assets: HashMap<String, Asset>,
-    placements: HashSet<(u32, u32)>,
+    placements: HashMap<(u32, u32), Placement>,
     next_id: u32,
     age: u64,
     bytes: usize,
-    layout: HashMap<u32, Placement>,
     context: Option<Context>,
 }
 impl Default for Cache {
@@ -445,11 +477,10 @@ impl Default for Cache {
         Self {
             client: 0,
             assets: HashMap::new(),
-            placements: HashSet::new(),
+            placements: HashMap::new(),
             next_id: 0xD0000000 | ((std::process::id() & 0xffff) << 12),
             age: 0,
             bytes: 0,
-            layout: HashMap::new(),
             context: None,
         }
     }
@@ -464,19 +495,10 @@ impl Cache {
             let ids: HashSet<_> = self
                 .placements
                 .iter()
-                .filter_map(|(id, slot)| {
+                .filter_map(|(&(id, slot), old)| {
                     let fixed = self.context == Some(context)
-                        && self.layout.get(slot).is_some_and(|old| {
-                            old.viewport
-                                && next.iter().any(|new| {
-                                    new.viewport
-                                        && (new.area() == old.area()
-                                            || (new.key == old.key
-                                                && new.source_rect.is_some()
-                                                && old.source_rect.is_some()))
-                                })
-                        });
-                    (!fixed).then_some(*id)
+                        && next.get((slot - 1) as usize).is_some_and(|new| old.can_replace(new));
+                    (!fixed).then_some(id)
                 })
                 .collect();
             for id in ids {
@@ -569,85 +591,55 @@ impl Cache {
             self.placements.clear();
             self.bytes = 0;
             self.client = context.client;
-            self.layout.clear();
         }
         SHOWING.store(!media.is_empty(), Ordering::Relaxed);
         let mut output = Vec::new();
         if !context.visible {
-            for &(id, p) in &self.placements {
+            for &(id, p) in self.placements.keys() {
                 delete(&mut output, id, Some(p), false);
             }
             self.placements.clear();
-            self.layout.clear();
             self.context = Some(context);
             return (media.to_vec(), output);
         }
         self.age += 1;
         let mut painted = Vec::new();
-        let mut next = HashSet::new();
+        let mut next = HashMap::new();
         let mut display = Vec::new();
-        let mut layout = HashMap::new();
         for (index, p) in media.iter().enumerate() {
-            if p.x.checked_add(p.cols).is_none_or(|x| x > context.width)
-                || p.y.checked_add(p.rows).is_none_or(|y| y > context.height)
-            {
+            let area = p.area;
+            if area.right() > context.width || area.bottom() > context.height {
                 continue;
             }
             if self.upload(directory, &p.key, &mut output).is_none() {
                 continue;
             }
             let asset = self.assets.get_mut(&p.key).unwrap();
-            let meta = &asset.meta;
-            if let Some([x, y, width, height]) = p.source_rect {
-                if x.checked_add(width)
-                    .is_none_or(|right| right > asset.size[0])
-                    || y.checked_add(height)
-                        .is_none_or(|bottom| bottom > asset.size[1])
-                {
-                    continue;
-                }
-            } else if p.top + p.rows > meta.rows || p.cols > meta.cols {
+            let Some([x, y, w, h]) = asset.crop(p) else {
                 continue;
-            }
+            };
             asset.age = self.age;
             let id = asset.id;
             let slot = index as u32 + 1;
-            layout.insert(slot, p.clone());
-            next.insert((id, slot));
+            next.insert((id, slot), p.clone());
             // Cursor positioning and graphics must be inside the SAME tmux
             // wrapper. A pane-local CUP outside it is not a client coordinate.
-            let pixel_rect = if let Some(source_rect) = p.source_rect {
-                source_rect
-            } else if asset.direct {
-                let top = u32::from(p.top) * asset.size[1] / u32::from(meta.rows);
-                [
-                    0,
-                    top,
-                    u32::from(p.cols) * asset.size[0] / u32::from(meta.cols),
-                    u32::from(p.top + p.rows) * asset.size[1] / u32::from(meta.rows) - top,
-                ]
-            } else {
-                [
-                    0,
-                    u32::from(p.top) * u32::from(meta.cell[1]),
-                    u32::from(p.cols) * u32::from(meta.cell[0]),
-                    u32::from(p.rows) * u32::from(meta.cell[1]),
-                ]
-            };
             passthrough(&mut display, format!(
-                "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={slot},q=2,x={},y={},w={},h={},c={},r={},C=1\x1b\\\x1b8",
-                context.y + p.y + 1, context.x + p.x + 1,
-                pixel_rect[0], pixel_rect[1], pixel_rect[2], pixel_rect[3], p.cols, p.rows).as_bytes());
+                "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={slot},q=2,x={x},y={y},w={w},h={h},c={},r={},C=1\x1b\\\x1b8",
+                context.y + area.y + 1,
+                context.x + area.x + 1,
+                area.width,
+                area.height,
+            ).as_bytes());
             painted.push(p.clone());
         }
         // Install the replacement before removing the previous placement.
         // In particular, a slow upload must leave the old viewport visible.
         output.extend_from_slice(&display);
-        for &(id, p) in self.placements.difference(&next) {
+        for &(id, p) in self.placements.keys().filter(|key| !next.contains_key(key)) {
             delete(&mut output, id, Some(p), false);
         }
         self.placements = next;
-        self.layout = layout;
         self.context = Some(context);
         (painted, output)
     }

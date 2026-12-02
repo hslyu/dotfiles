@@ -434,6 +434,7 @@ impl SidebarPdf {
         &mut self,
         area: Rect,
         buf: &mut Buffer,
+        viewports: &mut Vec<crate::inline_media::Placement>,
         frames: &crate::tui::FrameRequester,
     ) {
         if area.is_empty() {
@@ -515,28 +516,35 @@ impl SidebarPdf {
                 }
             }
         }
-        let text = if let Some(error) = &self.error {
-            error.clone()
+        let message = if let Some(error) = self.error.as_deref() {
+            Some(error)
         } else if self.view_error {
-            "Could not prepare image preview. Try another zoom level or reopen the file.".into()
+            Some("Could not prepare image preview. Try another zoom level or reopen the file.")
         } else if request.is_none() {
-            "Image graphics unavailable. Enable Codex inline media in a graphics-capable terminal."
-                .into()
+            Some("Image graphics unavailable. Enable Codex inline media in a graphics-capable terminal.")
         } else {
             match (&self.shown_view, spec) {
                 (Some(PreparedView::Asset(meta, size)), Some((spec, true))) => {
                     let (area, crop) = viewport_crop(body, spec, *size);
-                    crate::inline_media::place_viewport(buf, area, &meta.key, crop);
-                    String::new()
+                    viewports.push(crate::inline_media::viewport(area, &meta.key, Some(crop)));
+                    None
                 }
                 (Some(PreparedView::Raster(meta)), _) => {
-                    crate::inline_media::viewport_markers(meta)
+                    // A previously prepared view can outlive a sidebar resize.
+                    let area = Rect::new(
+                        body.x,
+                        body.y,
+                        meta.cols.min(body.width),
+                        meta.rows.min(body.height),
+                    );
+                    viewports.push(crate::inline_media::viewport(area, &meta.key, None));
+                    None
                 }
-                _ => "Rendering page…".into(),
+                _ => Some("Rendering page…"),
             }
         };
-        if !text.is_empty() {
-            Paragraph::new(text).render(body, buf);
+        if let Some(message) = message {
+            Paragraph::new(message).render(body, buf);
         }
         let mut hints = vec![
             crate::footer_hint::shortcut("+/- Ctrl-wheel", "zoom"),

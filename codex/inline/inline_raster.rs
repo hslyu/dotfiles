@@ -550,8 +550,8 @@ impl Raster {
         self.indices.len() + self.palette.len() * 3
     }
 
-    pub fn slice(&self, top: u16, rows: u16, cols: u16, tmux: bool) -> Option<Vec<u8>> {
-        if top >= 30 || rows == 0 || rows > 30 || cols == 0 || cols > 240 {
+    pub fn slice(&self, left: u16, top: u16, cols: u16, rows: u16, tmux: bool) -> Option<Vec<u8>> {
+        if left >= 240 || top >= 30 || rows == 0 || rows > 30 || cols == 0 || cols > 240 {
             return None;
         }
         let start = usize::from(top) * usize::from(self.cell[1]);
@@ -564,7 +564,11 @@ impl Raster {
         if height == 0 {
             return None;
         }
-        let width = (usize::from(cols) * usize::from(self.cell[0])).min(self.width);
+        let left = usize::from(left) * usize::from(self.cell[0]);
+        let width = (usize::from(cols) * usize::from(self.cell[0])).min(self.width.checked_sub(left)?);
+        if width == 0 {
+            return None;
+        }
         let mut output = Vec::with_capacity(width * height / 4);
         write!(output, "\x1bP0;1;0q\"1;1;{width};{height}").ok()?;
         for (i, rgb) in self.palette.iter().enumerate() {
@@ -584,7 +588,7 @@ impl Raster {
             }
             let mut active = [false; COLORS];
             for dy in 0..6.min(height - y) {
-                let offset = (start + y + dy) * self.width;
+                let offset = (start + y + dy) * self.width + left;
                 for (x, &color) in self.indices[offset..offset + width].iter().enumerate() {
                     let color = usize::from(color);
                     active[color] = true;

@@ -148,6 +148,18 @@ def apply(root):
 
 
 def patch_pdf(change):
+    change('bottom_pane/shortcut_hud.rs',
+           '        let area = self.render_overlay(viewport, frame.buffer);',
+           '''        let area = self.render_overlay(viewport, frame.buffer);
+        crate::inline_media::clip_viewports(&mut frame.inline_viewports, area);''')
+    change('app/owned_transcript.rs',
+           '                let buttons = close.paint(area, frame.buffer);',
+           '''                let buttons = close.paint(area, frame.buffer);
+                crate::inline_media::clip_viewports(&mut frame.inline_viewports, area);''')
+    change('app/owned_transcript.rs',
+           '        dialog.render(area, frame.buffer);',
+           '''        dialog.render(area, frame.buffer);
+        crate::inline_media::clip_viewports(&mut frame.inline_viewports, dialog.area(area));''')
     change('app/sidebar_document.rs', 'mod open_error;', 'mod open_error;\ninclude!("ropen.rs");')
     change('app.rs', 'mod sidebar_document;', 'mod sidebar_document;\npub(crate) use sidebar_document::RopenPress;')
     change('tui/link_pointer.rs', '    pub(crate) shape: PointerShape,',
@@ -169,7 +181,7 @@ def patch_pdf(change):
            '    Image(Box<SidebarImage>),\n    Pdf(Box<crate::sidebar_pdf::SidebarPdf>),')
     change(name, '            Ok(DocumentContent::Image(image)) => State::Image(image),',
            '            Ok(DocumentContent::Image(image)) => State::Image(image),\n            Ok(DocumentContent::Pdf(pdf)) => State::Pdf(pdf),')
-    change(name, '            State::Loading(started) => {', '''            State::Pdf(pdf) => pdf.paint(body, buf, frames),
+    change(name, '            State::Loading(started) => {', '''            State::Pdf(pdf) => pdf.paint(body, buf, &mut frame.inline_viewports, frames),
             State::Loading(started) => {''')
     change(name, '''    pub(super) fn owns_interaction_key(&self, key: KeyEvent) -> bool {
         matches!''', '''    pub(super) fn owns_interaction_key(&self, key: KeyEvent) -> bool {
@@ -248,6 +260,13 @@ def patch_legacy_view_image(change):
 
 def patch_terminal(root, change):
     modern='let mut images = std::mem::take(&mut frame.image_placements);' in (root/'custom_terminal.rs').read_text()
+    if modern:
+        change('custom_terminal.rs', '    pub(crate) image_placements: Vec<crate::transcript_image::ImagePlacement>,',
+               '    pub(crate) image_placements: Vec<crate::transcript_image::ImagePlacement>,\n    pub(crate) inline_viewports: Vec<crate::inline_media::Placement>,')
+        change('custom_terminal.rs', '            image_placements: Vec::new(),',
+               '            image_placements: Vec::new(),\n            inline_viewports: Vec::new(),')
+        change('custom_terminal.rs', '        let mut images = std::mem::take(&mut frame.image_placements);',
+               '        let mut images = std::mem::take(&mut frame.image_placements);\n        let inline_viewports = std::mem::take(&mut frame.inline_viewports);')
     change('custom_terminal.rs','    current: usize,','    current: usize,\n    inline_media: Vec<crate::inline_media::Placement>,\n    inline_geometry: Option<crate::inline_media::Geometry>,')
     change('custom_terminal.rs','            current: 0,','            current: 0,\n            inline_media: Vec::new(),\n            inline_geometry: None,')
     change('custom_terminal.rs', '        // Attempt to restore the cursor state', '        crate::inline_media::cleanup(&mut self.backend);\n        // Attempt to restore the cursor state')
@@ -261,8 +280,10 @@ def patch_terminal(root, change):
 ''' + focus_anchor)
     prepare_anchor=('        // A text clear, focus highlight, or full repaint can erase an otherwise stable image.' if modern
                     else '        // Not every terminal or multiplexer hides intermediate cursor moves')
-    change('custom_terminal.rs',prepare_anchor,'''        let media = crate::inline_media::prepare(self.current_buffer_mut());
-        let geometry = (!media.is_empty() || !self.inline_media.is_empty()).then(crate::inline_media::geometry);
+    prepare_media = ('        let mut media = crate::inline_media::prepare(self.current_buffer_mut());\n'
+                     '        media.extend(inline_viewports);\n' if modern
+                     else '        let media = crate::inline_media::prepare(self.current_buffer_mut());\n')
+    change('custom_terminal.rs',prepare_anchor,prepare_media+'''        let geometry = (!media.is_empty() || !self.inline_media.is_empty()).then(crate::inline_media::geometry);
         let cached_media = geometry.is_some_and(|g| g.cached());
         let repaint_media = geometry != self.inline_geometry || media != self.inline_media || crate::inline_media::rows_changed(self.previous_buffer(), self.current_buffer(), &media);
         // Decode/resize/encode before clearing any previously visible pixels.
