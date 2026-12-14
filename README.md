@@ -107,7 +107,9 @@ codex-update
 
 Use `codex-update --no-upgrade` to apply dotfiles changes to the installed
 Codex version. The updater installs the npm release, builds/reuses the matching
-patched executable, and restores the Codex launcher. npm itself stays unwrapped.
+patched executable, and restores the Codex launcher. For the standard user-local
+npm installation, `npm install -g @openai/codex` and `npm update -g @openai/codex`
+also restore the patch automatically. See [how the npm hook works](codex/inline/README.md#npm-updates).
 `oh-my-zsh/apps-local-install.sh`, the Ubuntu installer, and `dotupdate` use
 this same updater. Building requires Python 3, Git, Rust/Cargo (`rustup`),
 Node.js 20+, npm, and native build tools. Display math additionally uses Pillow,

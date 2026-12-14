@@ -38,6 +38,27 @@ sudo apt-get install python3-pil texlive-latex-extra texlive-publishers poppler-
 Missing math dependencies leave the upstream text-math fallback available.
 Restart Codex after an update.
 
+## npm updates
+
+When `~/.local/bin/npm` is the standard symlink to the same prefix's
+`lib/node_modules/npm/bin/npm-cli.js`, the updater installs a small hook at
+`share/codex-inline/npm-codex` and points that symlink to it. The original npm
+CLI stays in place. System npm and existing custom launchers are left alone.
+
+Run `npm install -g @openai/codex` or `npm update -g @openai/codex` as usual.
+If npm replaces the managed Codex launcher with the native CLI, the hook runs
+`codex-update --no-upgrade` for the same prefix. A new version may take several
+minutes to compile. Restart Codex when the command completes. Local installs and
+unrelated npm commands pass through. The updater calls npm directly to avoid
+re-entering its own lock.
+
+If a future Codex release changes the source layout, the hook reports the build
+failure and log location. The native CLI remains usable. After updating the
+patch, run `codex-update --no-upgrade` again. For an npm installation outside
+the managed prefix, use `codex-update` for upgrades.
+
+## Sidebar previews
+
 On Codex versions with file-preview tabs (0.172+), PDF links open rendered pages
 in the sidebar. Install Poppler (`pdfinfo` and `pdftoppm`, provided by
 `poppler-utils` on Ubuntu) on the host running the CLI. No macOS helper or SSH

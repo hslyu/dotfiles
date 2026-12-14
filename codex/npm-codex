@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Installed only over the npm-cli.js symlink in the managed user prefix.
+set -eu
+prefix="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
+# Some callers resolve bin/npm to share/codex-inline/npm-codex first.
+if [[ "${0##*/}" == npm-codex ]]; then prefix="${prefix%/share}"; fi
+npm="$prefix/lib/node_modules/npm/bin/npm-cli.js"
+codex="$prefix/bin/codex"
+native="$prefix/lib/node_modules/@openai/codex/bin/codex.js"
+
+# Let npm parse its own arguments. Only repair a launcher it actually replaced.
+global=false
+install=false
+for arg in "$@"; do
+    case "$arg" in
+        -g|--global|--global=true|--location=global) global=true ;;
+        install|i|in|add|update|up|upgrade|rebuild) install=true ;;
+        --dry-run|--dry-run=true) exec "$npm" "$@" ;;
+        --) break ;;
+    esac
+done
+if ! "$global" || ! "$install" || [[ ! "$codex" -ef "$prefix/share/codex-inline/inline.mjs" ]]; then
+    exec "$npm" "$@"
+fi
+
+status=0
+"$npm" "$@" || status=$?
+if [[ "$codex" -ef "$native" ]]; then
+    "$prefix/bin/codex-update" --no-upgrade --prefix "$prefix" || exit 1
+fi
+exit "$status"

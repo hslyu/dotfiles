@@ -55,19 +55,22 @@ def apply(root):
         crate::inline_media::set_wake(move || inline_requester.schedule_frame());''')
     change('tui/event_stream.rs', '                self.terminal_focused.store(true, Ordering::Relaxed);', '                self.terminal_focused.store(true, Ordering::Relaxed);\n                crate::inline_media::set_focused(true);')
     change('tui/event_stream.rs', '                self.terminal_focused.store(false, Ordering::Relaxed);', '                self.terminal_focused.store(false, Ordering::Relaxed);\n                crate::inline_media::set_focused(false);')
-    change('terminal_probe.rs', '        tty.write_all(&query)?;', '''        let inline_query = crate::inline_media::probe_query();
+    probe = 'terminal_capabilities/terminal_probe.rs'
+    if not (root/probe).exists():
+        probe = 'terminal_probe.rs'
+    change(probe, '        tty.write_all(&query)?;', '''        let inline_query = crate::inline_media::probe_query();
         let query_inline = !inline_query.is_empty();
         query.extend_from_slice(&inline_query);
         tty.write_all(&query)?;''')
     # Keep upstream's additional startup probes (including 0.172's Herdr
     # graphics detection) and replay parser; filter only our own replies.
-    change('terminal_probe.rs', '            query_identity,\n', '            query_inline,\n            query_identity,\n')
-    if 'parse_startup_input(&buffer, probe_herdr)' in edits['terminal_probe.rs']:
-        change('terminal_probe.rs', 'parse_startup_input(&buffer, probe_herdr)', 'parse_startup_input(&crate::inline_media::filter_probe(&buffer), probe_herdr)')
+    change(probe, '            query_identity,\n', '            query_inline,\n            query_identity,\n')
+    if '= parse_startup_input(&buffer,' in edits[probe]:
+        change(probe, '= parse_startup_input(&buffer,', '= parse_startup_input(&crate::inline_media::filter_probe(&buffer),')
     else:
-        change('terminal_probe.rs', '        crossterm::event::buffer_input(&startup_replay_input(&buffer))?;', '        crossterm::event::buffer_input(&startup_replay_input(&crate::inline_media::filter_probe(&buffer)))?;')
-    change('terminal_probe.rs', '        query_identity: bool,\n', '        query_inline: bool,\n        query_identity: bool,\n')
-    change('terminal_probe.rs', '            if startup_probe_complete(&probe, keyboard_probe)', '            let inline_complete = !query_inline || crate::inline_media::observe_probe(buffer);\n            if startup_probe_complete(&probe, keyboard_probe) && inline_complete')
+        change(probe, '        crossterm::event::buffer_input(&startup_replay_input(&buffer))?;', '        crossterm::event::buffer_input(&startup_replay_input(&crate::inline_media::filter_probe(&buffer)))?;')
+    change(probe, '        query_identity: bool,\n', '        query_inline: bool,\n        query_identity: bool,\n')
+    change(probe, '            if startup_probe_complete(&probe, keyboard_probe)', '            let inline_complete = !query_inline || crate::inline_media::observe_probe(buffer);\n            if startup_probe_complete(&probe, keyboard_probe) && inline_complete')
     change('markdown_render/math.rs','        let mut result = Self {',"        Self::new_with_cwd(input, options, width, None)\n    }\n\n    pub(super) fn new_with_cwd(input: &'a str, options: Options, width: Option<usize>, cwd: Option<&std::path::Path>) -> Self {\n        let mut result = Self {")
     change('markdown_render/math.rs',r'''        if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") {''',r'''        if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") && !input.contains("![") {''')
     if '                render::render(formula, display)' in edits['markdown_render/math.rs']:
@@ -102,7 +105,10 @@ def apply(root):
     }
 
     pub(super) fn events''')
-    change('lib.rs','    let local_settings = crate::local_settings::LocalSettings::for_tui(&config, &tui);','    crate::inline_media::set_active(mode.is_owned());\n    let local_settings = crate::local_settings::LocalSettings::for_tui(&config, &tui);')
+    settings = '    let local_settings = local_settings.for_tui(&tui);'
+    if settings not in edits['lib.rs']:
+        settings = '    let local_settings = crate::local_settings::LocalSettings::for_tui(&config, &tui);'
+    change('lib.rs', settings, '    crate::inline_media::set_active(mode.is_owned());\n' + settings)
     change('markdown_render.rs','let math = math::MathMarkdown::new(input, options, width);','let math = math::MathMarkdown::new_with_cwd(input, options, width, cwd);')
     if 'if let ([line], Some(link))' in (root/'history_cell/patches.rs').read_text():
         change('history_cell/patches.rs', '''        vec![truncate_line_with_ellipsis_if_overflow(
@@ -132,9 +138,21 @@ def apply(root):
     else:
         patch_legacy_view_image(change)
     if (root/'sidebar_image.rs').exists():
-        patch_pdf(change)
-        (root/'sidebar_pdf.rs').write_text((Path(__file__).parent/'sidebar_pdf.rs').read_text())
-        (root/'app/ropen.rs').write_text((Path(__file__).parent/'ropen.rs').read_text())
+        document=(root/'app/sidebar_document.rs').read_text()
+        patch_pdf(change, document)
+        sidebar=(Path(__file__).parent/'sidebar_pdf.rs').read_text()
+        if 'pub(crate) enum HintFocus' in (root/'footer_hint.rs').read_text():
+            sidebar=sidebar.replace('crate::footer_hint::shortcut(', 'crate::footer_hint::Hint::key(')
+            sidebar=sidebar.replace('crate::footer_hint::HintLine::new(hints, area.width)',
+                                    'crate::footer_hint::HintFocus::Active.render_row(hints, area.width)')
+        (root/'sidebar_pdf.rs').write_text(sidebar)
+        ropen=(Path(__file__).parent/'ropen.rs').read_text()
+        if 'let resolver = server.file_system();' in document:
+            ropen=ropen.replace('server.request_view()', 'server.file_system()')
+        if 'enum DocumentSource' in document:
+            ropen=ropen.replace('(doc.source, Some(doc.path.parent()?))',
+                'let DocumentSource::File { thread, .. } = doc.source else { return None; };\n            (thread, Some(doc.path.parent()?))')
+        (root/'app/ropen.rs').write_text(ropen)
     patch_terminal(root, change)
     for name,text in edits.items(): (root/name).write_text(text)
     (root/'frame_output.rs').write_text((Path(__file__).parent/'frame_output.rs').read_text())
@@ -147,7 +165,7 @@ def apply(root):
     (raster/'src/lib.rs').write_text((Path(__file__).parent/'inline_raster.rs').read_text())
 
 
-def patch_pdf(change):
+def patch_pdf(change, document):
     change('bottom_pane/shortcut_hud.rs',
            '        let area = self.render_overlay(viewport, frame.buffer);',
            '''        let area = self.render_overlay(viewport, frame.buffer);
@@ -187,6 +205,9 @@ def patch_pdf(change):
         matches!''', '''    pub(super) fn owns_interaction_key(&self, key: KeyEvent) -> bool {
         if let State::Pdf(pdf) = &self.state && pdf.owns_arrow(key) { return true; }
         matches!''')
+    if 'async fn decode_document(' in document:
+        patch_live_documents(change, name, document)
+        return
     change(name, '''    pub(super) fn allows_tab_shortcut(&self, key: KeyEvent) -> bool {
         match''', '''    pub(super) fn allows_tab_shortcut(&self, key: KeyEvent) -> bool {
         if let State::Pdf(pdf) = &self.state && pdf.owns_arrow(key) { return false; }
@@ -224,6 +245,47 @@ def patch_pdf(change):
                 if let Some(Document {
                     state: State::Ready { view, cells, .. },
                     link,''')
+
+
+def patch_live_documents(change, name, document):
+    # 0.177 shares one decoder between watched files and model snapshots.
+    # Keep the original read/cancellation and path-action handling intact.
+    for line in document.splitlines():
+        if 'State::Image(_)' in line:
+            change(name, line, line.replace('State::Image(_)', 'State::Image(_) | State::Pdf(_)'))
+    tab_key='    pub(super) fn allows_tab_shortcut(&self, key: KeyEvent, keymap: &RuntimeKeymap) -> bool {'
+    change(name, tab_key, tab_key + '''
+        if let State::Pdf(pdf) = &self.state && pdf.owns_arrow(key) { return false; }''')
+    change(name, '    if !(FileLink {', '''    if crate::sidebar_pdf::supports_path(&path.inferred_native_path_string()) {
+        return tokio::task::spawn_blocking(move || {
+            crate::sidebar_pdf::SidebarPdf::decode(&bytes)
+                .map(|pdf| DocumentContent::Pdf(Box::new(pdf)))
+        }).await?;
+    }
+    if !(FileLink {''')
+    decode='    tokio::task::spawn_blocking(move || match SidebarImage::decode(&bytes) {'
+    change(name, decode, '''    if crate::inline_media::pdf_geometry().is_some() {
+        return tokio::task::spawn_blocking(move || match crate::sidebar_pdf::SidebarPdf::decode_image(&bytes) {
+            Ok(image) => Ok(DocumentContent::Pdf(Box::new(image))),
+            Err(error) => AppServerSession::preview_text(bytes)
+                .map(DocumentContent::Text)
+                .map_err(|_| error),
+        }).await?;
+    }
+''' + decode)
+    enter='                if crate::key_hint::plain(KeyCode::Enter).is_press(*key)'
+    change(name, enter, '''                if let State::Pdf(pdf) = &mut doc.state && pdf.handle_key(*key) {
+                    tui.frame_requester().schedule_frame();
+                    return true;
+                }
+''' + enter)
+    mouse='                } else if let State::Ready { view, cells, .. } = &mut doc.state {'
+    change(name, mouse, '''                } else if let State::Pdf(pdf) = &mut doc.state {
+                    if pdf.handle_mouse(mouse.kind, mouse.modifiers) {
+                        tui.frame_requester().schedule_frame();
+                    }
+                    None
+''' + mouse)
 
 
 def patch_legacy_view_image(change):
@@ -270,7 +332,9 @@ def patch_terminal(root, change):
     change('custom_terminal.rs','    current: usize,','    current: usize,\n    inline_media: Vec<crate::inline_media::Placement>,\n    inline_geometry: Option<crate::inline_media::Geometry>,')
     change('custom_terminal.rs','            current: 0,','            current: 0,\n            inline_media: Vec::new(),\n            inline_geometry: None,')
     change('custom_terminal.rs', '        // Attempt to restore the cursor state', '        crate::inline_media::cleanup(&mut self.backend);\n        // Attempt to restore the cursor state')
-    focus_anchor=('        let first_id = if let Some(base) = self.tmux_kitty_image_base {' if modern
+    terminal=(root/'custom_terminal.rs').read_text()
+    base='virtual_image_base' if 'self.virtual_image_base' in terminal else 'tmux_kitty_image_base'
+    focus_anchor=('        let first_id = if let Some(base) = self.'+base+' {' if modern
                   else '        let changed = *retained_images != images;')
     change('custom_terminal.rs', focus_anchor, '''        // Commit focus restoration only after the observer has fresh coordinates.
         if crate::inline_media::defer_focus_frame() {
@@ -321,7 +385,7 @@ def patch_terminal(root, change):
             self.flush_updates(updates)?;
         }
 ''' + paint_anchor.split('\n',1)[1])
-    change('custom_terminal.rs','fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {','''// A trailing-row clear for selection outside an unchanged picture must not
+    protected_diff='''// A trailing-row clear for selection outside an unchanged picture must not
 // erase that picture. Split only those clears; ordinary frames keep the fast diff.
 fn protect_inline_media(updates: Vec<DrawCommand>, media: &[crate::inline_media::Placement], buffer: &Buffer) -> Vec<DrawCommand> {
     if media.is_empty() { return updates; }
@@ -351,6 +415,9 @@ fn protect_inline_media(updates: Vec<DrawCommand>, media: &[crate::inline_media:
     protected
 }
 
-fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {''')
+fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {'''
+    if 'ClearToEnd { x: u16, y: u16 }' in terminal:
+        protected_diff=protected_diff.replace('ClearToEnd { x, y, bg }','ClearToEnd { x, y }')
+    change('custom_terminal.rs','fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {',protected_diff)
 
 if __name__=='__main__': apply(sys.argv[1])

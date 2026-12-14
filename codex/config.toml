@@ -1,8 +1,42 @@
 model = "gpt-6.2-sol"
-model_reasoning_effort = "high"
+model_reasoning_effort = "medium"
 service_tier = "fast"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
+
+[tui]
+screen_reader_detection_done = true
+sidebar_width_percent = 45
+
+[tui.model_availability_nux]
+"gpt-6.1-sol" = 4
+
+[projects."/home/hslyu/research/GIF/GIF_latex"]
+trust_level = "trusted"
+
+[projects."/home/hslyu/research/hslyu.github.io"]
+trust_level = "trusted"
+
+[projects."/home/hslyu"]
+trust_level = "trusted"
+
+[projects."/home/hslyu/research/GIF"]
+trust_level = "trusted"
+
+[projects."/home"]
+trust_level = "trusted"
+
+[projects."/storage/hslyu"]
+trust_level = "trusted"
+
+[projects."/storage"]
+trust_level = "trusted"
+
+[projects."/home/hslyu/dotfiles"]
+trust_level = "trusted"
+
+[notice]
+hide_rate_limit_model_nudge = true
 
 [sandbox_workspace_write]
 network_access = true

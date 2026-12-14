@@ -34,7 +34,7 @@ backup_and_link oh-my-zsh ~/.config
 backup_and_link oh-my-zsh/starship.toml ~/.config
 
 if [[ -f "${CURRENT_DIR}/codex/config.toml" ]]; then
-	for codex_home in ~/.codex ~/.codex-personal; do
+	for codex_home in ~/.codex ~/.codex1 ~/.codex-personal; do
 		mkdir -p "${codex_home}"
 		backup_and_link codex/config.toml "${codex_home}"
 	done

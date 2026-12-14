@@ -112,6 +112,23 @@ def install_runtime(runtime,candidate,destination,version,*,reuse=False):
             raise
 
 
+def sync_linux_target(binary):
+    """The daemon validates the copied npm manifest against the patched CLI."""
+    if platform.system()!='Linux':return
+    path=binary.parent.parent/'codex-package.json'
+    manifest=json.loads(path.read_bytes())
+    cpu=platform.machine()
+    if manifest.get('target')!=f'{cpu}-unknown-linux-musl':return
+    # Only relabel a local build that actually uses the GNU ELF loader.
+    with binary.open('rb') as stream:
+        if b'/ld-linux-' not in stream.read(4096):return
+    manifest['target']=f'{cpu}-unknown-linux-gnu'
+    with tempfile.TemporaryDirectory(dir=path.parent.parent) as directory:
+        staged=Path(directory)/path.name
+        staged.write_text(json.dumps(manifest,indent=2)+'\n')
+        staged.replace(path)
+
+
 def toolchain(source,log):
     explicit=os.environ.get('CODEX_INLINE_TOOLCHAIN')
     if explicit: return explicit
@@ -197,7 +214,12 @@ def atomic_link(source, destination):
 def npm_command(prefix):
     current=shutil.which('npm',path=str(prefix/'bin')+os.pathsep+os.environ.get('PATH',''))
     if not current: raise RuntimeError('npm is missing; install Node.js 20+ first')
-    return Path(current).resolve()
+    # Never re-enter the update lock through our own npm hook.
+    current=Path(current)
+    managed=current.parent.parent
+    if current.resolve()==managed/'share/codex-inline/npm-codex':
+        return managed/'lib/node_modules/npm/bin/npm-cli.js'
+    return current.resolve()
 
 
 def find_native(prefix):
@@ -212,19 +234,22 @@ def restore_codex(prefix):
     if launcher.is_file(): atomic_link(launcher,prefix/'bin/codex')
 
 
+def install_script(source,destination):
+    with tempfile.NamedTemporaryFile(prefix='.inline-',dir=destination.parent,delete=False) as temporary:
+        temporary_path=Path(temporary.name)
+        try:
+            temporary.write(source.read_bytes())
+            temporary.close()
+            temporary_path.chmod(0o755)
+            temporary_path.replace(destination)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+
 def install(prefix,native):
     inline=prefix/'share/codex-inline'
     inline.mkdir(parents=True,exist_ok=True)
-    launcher=inline/'inline.mjs'
-    with tempfile.NamedTemporaryFile(prefix='.inline-',dir=inline,delete=False) as temporary:
-        temporary_path=Path(temporary.name)
-        try:
-            temporary.write((HERE/'inline.mjs').read_bytes())
-            temporary.close()
-            temporary_path.chmod(0o755)
-            temporary_path.replace(launcher)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+    install_script(HERE/'inline.mjs',inline/'inline.mjs')
     atomic_link(native,prefix/'bin/codex-native')
     for account in ('codex1','codex2','codex-personal'):
         atomic_link(HERE.parent/account,prefix/'bin'/account)
@@ -234,6 +259,13 @@ def install(prefix,native):
     atomic_link(Path(__file__).resolve(),inline/'update.py')
     atomic_link(Path(__file__).resolve(),prefix/'bin/codex-update')
     restore_codex(prefix)
+    # Leave system npm, version managers and third-party launchers alone.
+    npm=prefix/'bin/npm'
+    cli=prefix/'lib/node_modules/npm/bin/npm-cli.js'
+    hook=inline/'npm-codex'
+    if npm.is_symlink() and executable(cli) and npm.resolve() in (cli.resolve(),hook):
+        install_script(HERE.parent/'npm-codex',hook)
+        atomic_link(hook,npm)
     # One-time migration from copied build sources.
     obsolete=[inline/name for name in ['manage.py','patch.py','inline_media.rs',
         'inline_kitty.rs','inline_raster.rs','raster.Cargo.toml']]
@@ -260,6 +292,7 @@ def update(prefix,version='latest',*,no_upgrade=False,adopt=None,adopt_fingerpri
             native=find_native(prefix)
             install(prefix,native)
             binary=prepare(native,adopt,adopt_fingerprint=adopt_fingerprint)
+            sync_linux_target(binary)
             atomic_link(binary,CACHE/'active'/f'codex-{native_version(native)}')
             return binary
         finally:
