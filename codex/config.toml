@@ -3,3 +3,6 @@ model_reasoning_effort = "high"
 service_tier = "fast"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
+
+[sandbox_workspace_write]
+network_access = true
