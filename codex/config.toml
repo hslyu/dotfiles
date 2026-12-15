@@ -1,5 +1,5 @@
-model = "gpt-6.2-astra"
-model_reasoning_effort = "high"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "medium"
 service_tier = "fast"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"

@@ -14,15 +14,16 @@ codex-update --launchers-only
 
 The updater downloads the requested npm release (`--version VERSION` is optional),
 builds or reuses the matching patched Codex, and restores the launcher.
-The [Rust launcher](../launcher) selects the account, checks the local runtime
-and replaces itself with the CLI. With a matching installed runtime, startup
+The [Rust launcher](../launcher) selects the account and checks the local
+runtime. With a matching installed runtime, startup
 and account queries run directly in Rust. The original npm entry point remains
 available as a fallback. Python handles installation, legacy cache lookup,
 explicit history imports and display math.
-New sessions launched through `codex` use the latest available Sol
-from each account's cached model list with high reasoning and Fast mode.
-The launcher reads `../defaults.toml` for the reasoning and service tier and
-uses its model when the account catalog has no newer Sol. This file is shared
+New sessions launched through `codex` use the latest visible Astra model
+that supports medium reasoning in the selected account's cached model list.
+Fast mode stays enabled. The launcher reads `../defaults.toml` for the reasoning
+effort, service tier and fallback model when the cache has no compatible Astra.
+This file is shared
 across hosts. Account config files hold local settings such as trusted paths.
 Explicit command-line settings and resumed sessions keep their own choices.
 Launching a session only checks the cache; builds run through the updater.
@@ -59,7 +60,7 @@ codex resume                                 # Open the native picker across acc
 codex resume --last                          # Resume the most recently updated chat
 codex --account user@example.org resume      # Select a login by email
 codex --account user@example.org:sci resume  # Select a workspace for a shared email
-codex --account auto resume                  # Select an eligible login at launch
+codex --account auto resume                  # Compare all logins before opening the picker
 codex chats --list --archived                # Print archived chats
 codex --account other login --device-auth    # Register another account
 ```
@@ -76,16 +77,24 @@ The launcher skips an existing combination of user and workspace.
 `~/.codex` and preserves the source homes. Run it again after any sessions from
 before the import finish to pick up their latest turns. Use `/resume` within a
 running session to open the same picker. Use `codex resume --include-non-interactive`
-to include background and scripted sessions. `--account auto` selects a login
-once at launch from accounts whose usage status the server confirms. With shared
-history enabled, local interactive sessions including `codex` and `codex resume`
-use automatic selection by default. An explicit `--account` or `CODEX_HOME`
-selects a specific login. The conversation uses that login until the CLI exits.
+to include background and scripted sessions.
 
-Automatic selection checks live usage for each account in parallel before
-opening the terminal UI. It skips the separate account lookup when the saved
-email and plan are still current. These labels are cached for up to 24 hours in
-owner-only files under `$XDG_CACHE_HOME/codex-inline/account-labels` (by default
+With shared history enabled, `codex` opens the editable composer while checking
+the last interactive login. You can type or paste during startup. If that login
+has no confirmed allowance, the launcher checks the others in parallel and
+chooses the one with the most remaining capacity. With no saved choice it
+checks everyone. The CLI opens the selected session only after confirmation.
+If none qualify, startup stops. The account stays fixed for the session.
+
+Use `--account auto` to compare all logins before launch. A named `--account`
+or an inherited `CODEX_HOME` pins a login. Older builds and homes with a
+per-account `.env` use the pre-launch check so startup reads the correct
+environment. Deferred startup uses a private, per-process home link and a
+local socket. The launcher removes them when the CLI exits.
+
+The launcher saves the last local account name and caches email and plan
+labels for up to 24 hours in owner-only files under
+`$XDG_CACHE_HOME/codex-inline/account-labels` (by default
 `~/.cache/codex-inline/account-labels`). Changes to the login file, account
 config or reported plan trigger a fresh lookup. Run `codex accounts` to refresh
 all labels. Usage limits and credentials are never stored in this cache.

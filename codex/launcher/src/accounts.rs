@@ -43,6 +43,15 @@ fn mkdir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn save(path: &Path, value: &Value) -> Result<()> {
+    let parent = path.parent().context("Missing cache directory")?;
+    mkdir(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut file, value)?;
+    file.persist(path)?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Query {
     Email,
@@ -159,15 +168,10 @@ impl Login {
     }
 
     fn save_label(&self, path: &Path, key: &Value) -> Result<()> {
-        let parent = path.parent().context("Missing cache directory")?;
-        mkdir(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(
-            &mut file,
+        save(
+            path,
             &json!({"key":key, "email":self.email, "plan":self.plan}),
-        )?;
-        file.persist(path)?;
-        Ok(())
+        )
     }
 
     fn usage(&mut self, report: &Value) {
@@ -350,7 +354,7 @@ impl Launcher {
         if !matches!(query, Query::Auto | Query::Usage) {
             return self.read(dir, query).await;
         }
-        let path = self.cache_dir().join("account-labels").join(name);
+        let path = self.cache.join("account-labels").join(name);
         let key = label_key(dir);
         if query == Query::Auto
             && let Some(mut login) = key.as_ref().and_then(|k| Login::cached_label(&path, k))
@@ -375,32 +379,96 @@ impl Launcher {
         Ok(login)
     }
 
-    async fn logins(&self, query: Query) -> Result<Vec<Login>> {
-        let mut logins = join_all(self.homes()?.into_iter().map(|(name, dir)| async move {
+    async fn logins(&self, query: Query, first: Option<&Path>) -> Result<Vec<Login>> {
+        let mut homes = self.homes()?;
+        let mut logins = Vec::new();
+        if let Some(index) = homes
+            .iter()
+            .position(|(_, dir)| Some(dir.as_path()) == first)
+        {
+            let (name, dir) = homes.remove(index);
             let info = self.lookup(&name, &dir, query).await.unwrap_or_default();
-            Login { name, dir, ..info }
-        }))
-        .await;
+            logins.push(Login { name, dir, ..info });
+        }
+        // Other logins only need cached labels for disambiguating the email.
+        let chosen = logins.first().is_some_and(|login| login.remaining > 0.);
+        logins.extend(
+            join_all(homes.into_iter().map(|(name, dir)| async move {
+                let info = if chosen {
+                    let path = self.cache.join("account-labels").join(&name);
+                    label_key(&dir)
+                        .and_then(|k| Login::cached_label(&path, &k))
+                        .unwrap_or_default()
+                } else {
+                    self.lookup(&name, &dir, query).await.unwrap_or_default()
+                };
+                Login { name, dir, ..info }
+            }))
+            .await,
+        );
         label(&mut logins);
         Ok(logins)
     }
 
+    fn last_path(&self) -> PathBuf {
+        self.cache.join("account-labels/last.json")
+    }
+
+    pub fn managed(&self, dir: &Path) -> Result<Option<String>> {
+        let Ok(dir) = dir.canonicalize() else {
+            return Ok(None);
+        };
+        Ok(self.homes()?.into_iter().find_map(|(name, home)| {
+            home.canonicalize()
+                .is_ok_and(|path| path == dir)
+                .then_some(name)
+        }))
+    }
+
+    pub fn remember(&self, dir: &Path) -> Result<()> {
+        let path = self.last_path();
+        if let Some(name) = self.managed(dir)?
+            && read_json(&path) != name
+        {
+            save(&path, &Value::String(name))?;
+        }
+        Ok(())
+    }
+
+    pub fn preview(&self) -> Option<(PathBuf, bool)> {
+        let last = read_json(&self.last_path());
+        let mut homes = self.homes().ok()?;
+        // arg0 reads .env before terminal initialization. Never mix login environments.
+        if homes.iter().any(|(_, home)| home.join(".env").exists()) {
+            return None;
+        }
+        homes.retain(|(_, dir)| dir.join("auth.json").is_file());
+        let index = homes.iter().position(|(name, _)| last == *name);
+        let (_, dir) = homes.get(index.unwrap_or_default())?;
+        Some((dir.clone(), index.is_some()))
+    }
+
+    pub async fn best(&self, first: Option<&Path>) -> Result<(PathBuf, String)> {
+        let mut best: Option<Login> = None;
+        for login in self.logins(Query::Auto, first).await? {
+            if login.remaining > best.as_ref().map_or(0., |b| b.remaining) {
+                best = Some(login);
+            }
+        }
+        let login = best.context("사용 가능한 계정을 확인할 수 없습니다. codex accounts에서 로그인과 잔여량을 확인하세요.")?;
+        Ok((login.dir, login.label))
+    }
+
     pub async fn select(&self, name: &str, args: &[&str]) -> Result<PathBuf> {
         if name == "auto" {
-            let mut best: Option<Login> = None;
-            for login in self.logins(Query::Auto).await? {
-                if login.remaining > best.as_ref().map_or(0., |b| b.remaining) {
-                    best = Some(login);
-                }
-            }
-            let best = best.context("사용 가능한 계정을 확인할 수 없습니다. codex accounts에서 로그인과 잔여량을 확인하세요.")?;
-            eprintln!("[codex] Account: {}", best.label);
-            return Ok(best.dir);
+            let (dir, label) = self.best(None).await?;
+            eprintln!("[codex] Account: {label}");
+            return Ok(dir);
         }
         if name.contains('@') {
             let key = name.to_lowercase();
             let mut matches: Vec<_> = self
-                .logins(Query::Email)
+                .logins(Query::Email, None)
                 .await?
                 .into_iter()
                 .filter(|a| {
@@ -485,7 +553,7 @@ impl Launcher {
             login.key.is_some() && temp.path().join("auth.json").is_file(),
             "ChatGPT 파일 로그인이 필요합니다."
         );
-        let mut saved = self.logins(Query::Identity).await?;
+        let mut saved = self.logins(Query::Identity, None).await?;
         if let Some(dup) = saved.iter().find(|a| a.key == login.key) {
             println!("이미 등록된 계정입니다. {}", dup.label);
             return Ok(true);
@@ -521,7 +589,7 @@ impl Launcher {
     pub async fn accounts(&self, args: &[&str]) -> Result<()> {
         match args {
             [] => {
-                for login in self.logins(Query::Usage).await? {
+                for login in self.logins(Query::Usage, None).await? {
                     let mut status = login.status;
                     if status.is_empty() {
                         let mut cmd = self.for_account(&login.dir);
@@ -562,6 +630,62 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_checks_the_last_login_then_only_the_remaining_logins() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let launcher = Launcher {
+            home: home.into(),
+            root: home.join(".codex"),
+            cache: home.join("cache"),
+            native: home.join("fixture"),
+            ..Launcher::new()?
+        };
+        let first = launcher.root.join("accounts/alpha");
+        let last = launcher.root.join("accounts/beta");
+        for dir in [&first, &last] {
+            mkdir(dir)?;
+            fs::write(dir.join("auth.json"), "fixture")?;
+        }
+        fs::write(
+            &launcher.native,
+            r#"#!/bin/sh
+cd "$(dirname "$0")"
+echo "${CODEX_HOME##*/}" >> calls
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+id=2
+case "$request" in
+  *account/read*)
+    echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"a@example.org","planType":"sci"}}}'
+    read -r request
+    id=3 ;;
+esac
+used=100
+case "${CODEX_HOME##*/}" in alpha) used=4 ;; beta) test -e capped || used=75 ;; esac
+echo '{"id":'$id',"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":'$used'}}}}'
+"#,
+        )?;
+        fs::set_permissions(&launcher.native, fs::Permissions::from_mode(0o700))?;
+        save(&launcher.last_path(), &json!("../../unknown"))?;
+        assert_eq!(launcher.preview(), Some((first.clone(), false)));
+        launcher.remember(&last)?;
+        assert_eq!(launcher.preview(), Some((last.clone(), true)));
+        assert_eq!(launcher.best(Some(&last)).await?.0, last);
+        assert_eq!(fs::read_to_string(home.join("calls"))?, "beta\n");
+        fs::write(home.join("capped"), "")?;
+        assert_eq!(launcher.best(Some(&last)).await?.0, first);
+        let calls = fs::read_to_string(home.join("calls"))?;
+        assert_eq!(calls.lines().filter(|&s| s == "beta").count(), 2);
+        assert_eq!(calls.lines().filter(|&s| s == "alpha").count(), 1);
+        fs::write(first.join(".env"), "")?;
+        assert!(launcher.preview().is_none());
+        Ok(())
+    }
 
     #[test]
     fn cached_labels_never_grant_usage_or_survive_login_changes() -> Result<()> {

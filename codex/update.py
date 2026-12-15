@@ -102,6 +102,7 @@ def install_runtime(runtime,candidate,destination,version,*,reuse=False):
         if not runtime_ready(binary,version):
             raise RuntimeError('Staged Codex runtime is incomplete')
         (staged/'shared-history').touch()
+        (staged/'bin'/'deferred-account').touch()
         previous=temporary/'previous'
         if root.exists():
             root.replace(previous)

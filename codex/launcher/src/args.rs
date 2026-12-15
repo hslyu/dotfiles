@@ -132,20 +132,14 @@ impl Mode {
             .and_then(|s| s.parse::<toml::Table>().ok())
             .unwrap_or_default();
         let setting = |key: &str| settings.get(key).and_then(toml::Value::as_str);
-        let mut set = |key: &str, value: &str| {
-            args.extend([
-                "-c".into(),
-                format!("{key}={}", serde_json::Value::from(value)),
-            ])
-        };
+        let mut set =
+            |key: &str, value: &str| args.push(format!("{key}={}", serde_json::Value::from(value)));
         if self.model {
-            let fallback = setting("model").unwrap_or("gpt-6.2-sol");
+            let fallback = setting("model").unwrap_or("gpt-6.3-astra");
+            let effort = setting("model_reasoning_effort").unwrap_or("medium");
             let catalog = read_json(&home.join("models_cache.json"));
-            set("model", latest_sol(&catalog, fallback));
-            set(
-                "model_reasoning_effort",
-                setting("model_reasoning_effort").unwrap_or("high"),
-            );
+            set("model", latest_astra(&catalog, fallback, effort));
+            set("model_reasoning_effort", effort);
         }
         if self.tier {
             set(
@@ -160,11 +154,11 @@ impl Mode {
     }
 }
 
-fn latest_sol<'a>(catalog: &'a serde_json::Value, fallback: &'a str) -> &'a str {
+fn latest_astra<'a>(catalog: &'a serde_json::Value, fallback: &'a str, effort: &str) -> &'a str {
     fn version(slug: &str) -> Option<Vec<u32>> {
         let mut parts = slug
             .strip_prefix("gpt-")?
-            .strip_suffix("-sol")?
+            .strip_suffix("-astra")?
             .split('.')
             .map(str::parse)
             .collect::<Result<Vec<_>, _>>()
@@ -174,22 +168,26 @@ fn latest_sol<'a>(catalog: &'a serde_json::Value, fallback: &'a str) -> &'a str 
         }
         Some(parts)
     }
-    let Some(mut current) = version(fallback) else {
+    if version(fallback).is_none() {
         return fallback;
-    };
-    let mut best = fallback;
-    for model in catalog["models"].as_array().into_iter().flatten() {
-        if model["visibility"] == "list"
-            && model["supported_in_api"] != false
-            && let Some(slug) = model["slug"].as_str()
-            && let Some(candidate) = version(slug)
-            && candidate > current
-        {
-            best = slug;
-            current = candidate;
-        }
     }
-    best
+    catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| {
+            model["visibility"] == "list"
+                && model["supported_in_api"] != false
+                && model["supported_reasoning_levels"]
+                    .as_array()
+                    .is_none_or(|levels| levels.iter().any(|level| level["effort"] == effort))
+        })
+        .filter_map(|model| {
+            let slug = model["slug"].as_str()?;
+            Some((version(slug)?, slug))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map_or(fallback, |(_, slug)| slug)
 }
 
 #[cfg(test)]
@@ -230,13 +228,38 @@ mod tests {
     }
 
     #[test]
-    fn newest_visible_sol_uses_numeric_versions() {
+    fn newest_compatible_astra_uses_numeric_versions() {
         let models = json!({"models":[
-            {"slug":"gpt-6.10-sol","visibility":"list"},
-            {"slug":"gpt-7-sol","visibility":"hidden"},
-            {"slug":"gpt-8-sol","visibility":"list","supported_in_api":false}
+            {"slug":"gpt-6.10-astra","visibility":"list","supported_reasoning_levels":[{"effort":"medium"}]},
+            {"slug":"gpt-6.9-astra","visibility":"list"},
+            {"slug":"gpt-7-astra","visibility":"hidden"},
+            {"slug":"gpt-8-astra","visibility":"list","supported_in_api":false},
+            {"slug":"gpt-9-astra","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]},
+            {"slug":"gpt-10-sol","visibility":"list"}
         ]});
-        assert_eq!(latest_sol(&models, "gpt-6.9-sol"), "gpt-6.10-sol");
-        assert_eq!(latest_sol(&models, "custom"), "custom");
+        assert_eq!(
+            latest_astra(&models, "gpt-6.3-astra", "medium"),
+            "gpt-6.10-astra"
+        );
+        assert_eq!(latest_astra(&models, "custom", "medium"), "custom");
+        assert_eq!(
+            latest_astra(&json!({}), "gpt-6.3-astra", "medium"),
+            "gpt-6.3-astra"
+        );
+    }
+
+    #[test]
+    fn new_sessions_default_to_astra_medium() {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [&[][..], &["exec", "prompt"]] {
+            assert_eq!(
+                Mode::parse(args).defaults(dir.path(), dir.path()),
+                [
+                    r#"model="gpt-6.3-astra""#,
+                    r#"model_reasoning_effort="medium""#,
+                    r#"service_tier="priority""#,
+                ]
+            );
+        }
     }
 }

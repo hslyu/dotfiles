@@ -4,20 +4,31 @@ mod server;
 
 use anyhow::{Context, Result, bail, ensure};
 use args::Mode;
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 use std::{
     env, fs,
     io::{self, IsTerminal},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
-use tokio::{process, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    net::UnixListener,
+    process,
+    signal::unix::{SignalKind, signal},
+    time::timeout,
+};
 
 struct Launcher {
     home: PathBuf,
     root: PathBuf,
+    cache: PathBuf,
     dir: PathBuf,
     package: PathBuf,
     native: PathBuf,
@@ -64,6 +75,7 @@ fn runtime(link: &Path, version: &str, history: bool) -> Option<PathBuf> {
 
 fn set_home(cmd: &mut Command, home: &Path) {
     cmd.env("CODEX_HOME", home)
+        .env_remove("CODEX_INLINE_SELECT")
         .env_remove("CODEX_SQLITE_HOME")
         .env_remove("CODEX_INLINE_HISTORY_HOME");
 }
@@ -72,6 +84,10 @@ impl Launcher {
     fn new() -> Result<Self> {
         let home = env::home_dir().context("Cannot find home directory")?;
         let root = home.join(".codex");
+        let cache = env_path("XDG_CACHE_HOME")
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| home.join(".cache"))
+            .join("codex-inline");
         let dir = env::current_exe()?
             .canonicalize()?
             .parent()
@@ -93,6 +109,7 @@ impl Launcher {
         Ok(Self {
             home,
             root,
+            cache,
             dir,
             package,
             native,
@@ -120,15 +137,9 @@ impl Launcher {
         cmd
     }
 
-    fn cache_dir(&self) -> PathBuf {
-        env_path("XDG_CACHE_HOME")
-            .unwrap_or_else(|| self.home.join(".cache"))
-            .join("codex-inline")
-    }
-
     fn patched(&self, history: bool) -> Option<PathBuf> {
         let link = self
-            .cache_dir()
+            .cache
             .join("active")
             .join(format!("codex-{}", self.version));
         if let Some(bin) = runtime(&link, &self.version, history) {
@@ -164,7 +175,8 @@ impl Launcher {
             return Ok(self.native());
         };
         let mut cmd = Command::new(bin);
-        cmd.env("CODEX_MANAGED_BY_NPM", "1");
+        cmd.env("CODEX_MANAGED_BY_NPM", "1")
+            .env_remove("CODEX_INLINE_SELECT");
         if media {
             cmd.env("CODEX_INLINE_MEDIA", "1")
                 .env("CODEX_INLINE_RENDERER", self.dir.join("render.py"));
@@ -182,6 +194,79 @@ impl Launcher {
             }
         }
         Ok(cmd)
+    }
+
+    // Paint the real composer while checking usage. Only the launcher can change
+    // this private alias, once, before the TUI opens an account-bound session.
+    async fn start(
+        &self,
+        mut cmd: Command,
+        mode: &Mode,
+        preview: &Path,
+        prefer: bool,
+    ) -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .prefix("start-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&self.cache)?;
+        let home = tmp.path().join("home");
+        let socket = tmp.path().join("select");
+        let listener = UnixListener::bind(&socket)?;
+        symlink(std::path::absolute(preview)?, &home)?;
+        set_home(&mut cmd, &home);
+        let root = self.root.canonicalize()?;
+        cmd.env("CODEX_INLINE_SELECT", socket)
+            .env("CODEX_SQLITE_HOME", &root)
+            .env("CODEX_INLINE_HISTORY_HOME", &root);
+        // An SSH disconnect can signal just the wrapper. Keep the home alive
+        // until the terminal process exits, then let TempDir remove it.
+        let mut hup = signal(SignalKind::hangup())?;
+        let mut term = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut child = process::Command::from(cmd).kill_on_drop(true).spawn()?;
+        let wait = async {
+            let sig = tokio::select! {
+                status = child.wait() => return status,
+                _ = hup.recv() => Signal::HUP,
+                _ = term.recv() => Signal::TERM,
+                _ = interrupt.recv() => Signal::INT,
+            };
+            if let Some(pid) = child.id().and_then(|id| Pid::from_raw(id as i32)) {
+                let _ = kill_process(pid, sig);
+            }
+            child.wait().await
+        };
+        tokio::pin!(wait);
+        let select = async {
+            let (client, choice) =
+                tokio::join!(listener.accept(), self.best(prefer.then_some(preview)));
+            let (mut stream, _) = client?;
+            let result = choice.and_then(|(dir, label)| {
+                if dir != preview {
+                    let next = tmp.path().join("next");
+                    symlink(std::path::absolute(&dir)?, &next)?;
+                    fs::rename(next, &home)?;
+                }
+                let _ = self.remember(&dir);
+                Ok((label, mode.defaults(&self.dir, &dir)))
+            });
+            let data = match result {
+                Ok(selection) => serde_json::json!({"Ok": selection}),
+                Err(error) => serde_json::json!({"Err": error.to_string()}),
+            };
+            stream.write_all(&serde_json::to_vec(&data)?).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let status = tokio::select! {
+            status = &mut wait => status?,
+            result = select => { result?; wait.await? }
+        };
+        drop(tmp);
+        std::process::exit(
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+        )
     }
 
     async fn run(&self) -> Result<()> {
@@ -204,6 +289,18 @@ impl Launcher {
         let mode = Mode::parse(args);
         let inherited = env_path("CODEX_HOME");
         if name.is_none() && shared && mode.interactive && inherited.is_none() {
+            if terminal()
+                && let Some((preview, prefer)) = self.preview()
+            {
+                let mut cmd = self.command(true, true).await?;
+                if Path::new(cmd.get_program())
+                    .with_file_name("deferred-account")
+                    .is_file()
+                {
+                    cmd.args(&raw);
+                    return self.start(cmd, &mode, &preview, prefer).await;
+                }
+            }
             name = Some("auto");
         }
         if name == Some("auto") {
@@ -217,25 +314,25 @@ impl Launcher {
         let account = std::path::absolute(account)?;
         let history = shared
             && mode.history
-            && (name == Some("auto")
-                || account == self.root
-                || self
-                    .homes()?
-                    .iter()
-                    .any(|(_, dir)| std::path::absolute(dir).is_ok_and(|d| d == account)));
+            && (name == Some("auto") || account == self.root || self.managed(&account)?.is_some());
         let mut cmd = self
             .command(history, mode.interactive && terminal())
             .await?;
         if name.is_some() {
             set_home(&mut cmd, &account);
+            if history && mode.interactive {
+                let _ = self.remember(&account);
+            }
         }
         if history {
             let root = self.root.canonicalize()?;
             cmd.env("CODEX_SQLITE_HOME", &root)
                 .env("CODEX_INLINE_HISTORY_HOME", &root);
         }
-        cmd.args(mode.defaults(&self.dir, &account))
-            .args(&raw[raw.len() - args.len()..]);
+        for setting in mode.defaults(&self.dir, &account) {
+            cmd.arg("-c").arg(setting);
+        }
+        cmd.args(&raw[raw.len() - args.len()..]);
         Err(cmd.exec().into())
     }
 }

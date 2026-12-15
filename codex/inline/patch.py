@@ -153,6 +153,22 @@ def apply(root):
             ropen=ropen.replace('(doc.source, Some(doc.path.parent()?))',
                 'let DocumentSource::File { thread, .. } = doc.source else { return None; };\n            (thread, Some(doc.path.parent()?))')
         (root/'app/ropen.rs').write_text(ropen)
+    # Don't start a desktop session just to read motion preferences over SSH.
+    motion = 'system_motion.rs'
+    if (root/motion).is_file():
+        marker = '        let connection = zbus::Connection::session().await.ok()?;'
+        change(motion, marker, marker + '''
+        if std::env::var_os("SSH_CONNECTION").is_some()
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        {
+            let bus = zbus::fdo::DBusProxy::new(&connection).await.ok()?;
+            let portal = zbus::names::BusName::try_from("org.freedesktop.portal.Desktop").ok()?;
+            if !bus.name_has_owner(portal).await.ok()? {
+                return None;
+            }
+        }''')
+    patch_account_startup(root, change)
     patch_shared_history(root, change)
     patch_terminal(root, change)
     for name,text in edits.items(): (root/name).write_text(text)
@@ -163,6 +179,76 @@ def apply(root):
     (raster/'src').mkdir(parents=True,exist_ok=True)
     (raster/'Cargo.toml').write_text((Path(__file__).parent/'raster.Cargo.toml').read_text())
     (raster/'src/lib.rs').write_text((Path(__file__).parent/'inline_raster.rs').read_text())
+
+
+def patch_account_startup(root, change):
+    # Factor out upstream's terminal constructor so both paths paint exactly
+    # once. Keep the same event stream, draft, paste state and submission intent.
+    name = 'startup_orchestration.rs'
+    src = (root/name).read_text()
+    start = src.index('    let (initialized_terminal, terminal_restore_guard) =')
+    size = src.index('    // Snapshot the backend size', start)
+    unpack = src.index('    let startup_presentation::StartupPresentation', size)
+    finish = src.index('    screen.use_alt_screen =', unpack)
+    end = src.index('    let implicit_connection =', finish)
+    constructor = src[start:size] + src[finish:end].replace(
+        '    let mut startup_draft = startup_draft::StartupDraft::new(',
+        '    startup_draft::StartupDraft::new(').rstrip().removesuffix('?;')
+    change(name, src[start:end], src[unpack:finish].replace('mut screen,','screen,') + '''
+    let mut startup_draft = match early_draft {
+        Some(draft) => draft,
+        None => open_draft(&cli, initial_screen, session_action, screen, &local_settings).await?,
+    };
+    let terminal_size_tags = crate::terminal_size_telemetry::tags(
+        startup_draft.tui_mut().terminal.last_known_screen_size,
+    );
+
+''')
+    action = src[src.index('    let session_action = if cli.fork_picker'):src.index('    // Local-daemon discovery')]
+    change(name, action, '')
+    marker = 'pub(super) async fn run_main_inner('
+    change(name, marker, '''async fn open_draft(
+    cli: &Cli,
+    initial_screen: startup_draft::StartupDraftInitialScreen,
+    session_action: startup_draft::StartupDraftSessionAction,
+    mut screen: startup_draft::StartupScreen,
+    local_settings: &crate::local_settings::LocalSettings,
+) -> std::io::Result<startup_draft::StartupDraft> {
+''' + constructor + '''
+}
+
+''' + marker)
+    # Only local presentation settings are needed for editing. Resolve the
+    # selected home before loading its policy, configuration or app server.
+    marker = '    let (sandbox_mode, approval_policy) = if cli.dangerously_bypass_approvals_and_sandbox {'
+    change(name, marker, action + '''
+    let early_draft = if let Some(socket) = std::env::var_os("CODEX_INLINE_SELECT") {
+        use tokio::io::AsyncReadExt;
+        let stream = tokio::net::UnixStream::connect(socket).await?;
+        let preview = startup_presentation::load(
+            &cli,
+            find_codex_home()?.as_path(),
+            loader_overrides.clone(),
+            cli.config_overrides.parse_overrides().map_err(std::io::Error::other)?,
+            config_cwd_for_app_server_target(cli.cwd.as_deref(), &AppServerTarget::Embedded, false)?,
+        ).await?;
+        let initial = if cli.resume_picker || cli.fork_picker || cli.agents_overview {
+            startup_draft::StartupDraftInitialScreen::SessionPicker
+        } else {
+            startup_draft::StartupDraftInitialScreen::Composer
+        };
+        let mut draft = open_draft(&cli, initial, session_action, preview.screen, &preview.local_settings).await?;
+        let mut bytes = Vec::new();
+        draft.run_until(stream.take(65536).read_to_end(&mut bytes)).await??;
+        let response: Result<(String, Vec<String>), String> = serde_json::from_slice(&bytes)?;
+        let (label, defaults) = response.map_err(std::io::Error::other)?;
+        cli.config_overrides.raw_overrides.splice(0..0, defaults);
+        draft.tui_mut().insert_history_lines(vec![format!("[codex] Account: {label}").into()]);
+        Some(draft)
+    } else {
+        None
+    };
+''' + marker)
 
 
 def patch_shared_history(root, change):
