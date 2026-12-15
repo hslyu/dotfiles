@@ -1,5 +1,5 @@
-model = "gpt-6.2-sol"
-model_reasoning_effort = "medium"
+model = "gpt-6.2-astra"
+model_reasoning_effort = "high"
 service_tier = "fast"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
@@ -11,29 +11,15 @@ sidebar_width_percent = 45
 [tui.model_availability_nux]
 "gpt-6.1-sol" = 4
 
-[projects."/home/hslyu/research/GIF/GIF_latex"]
-trust_level = "trusted"
-
-[projects."/home/hslyu/research/hslyu.github.io"]
-trust_level = "trusted"
-
-[projects."/home/hslyu"]
-trust_level = "trusted"
-
-[projects."/home/hslyu/research/GIF"]
-trust_level = "trusted"
-
-[projects."/home"]
-trust_level = "trusted"
-
-[projects."/storage/hslyu"]
-trust_level = "trusted"
-
-[projects."/storage"]
-trust_level = "trusted"
-
-[projects."/home/hslyu/dotfiles"]
-trust_level = "trusted"
+[projects]
+"/home/hslyu/research/GIF/GIF_latex".trust_level = "trusted"
+"/home/hslyu/research/hslyu.github.io".trust_level = "trusted"
+"/home/hslyu".trust_level = "trusted"
+"/home/hslyu/research/GIF".trust_level = "trusted"
+"/home".trust_level = "trusted"
+"/storage/hslyu".trust_level = "trusted"
+"/storage".trust_level = "trusted"
+"/home/hslyu/dotfiles".trust_level = "trusted"
 
 [notice]
 hide_rate_limit_model_nudge = true

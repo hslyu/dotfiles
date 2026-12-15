@@ -6,9 +6,12 @@ prefix="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 if [[ "${0##*/}" == npm-codex ]]; then prefix="${prefix%/share}"; fi
 npm="$prefix/lib/node_modules/npm/bin/npm-cli.js"
 codex="$prefix/bin/codex"
-native="$prefix/lib/node_modules/@openai/codex/bin/codex.js"
+launcher="$prefix/share/codex-inline/launcher"
+package="$prefix/lib/node_modules/@openai/codex"
+native="$package/bin/codex.js"
+manifest="$package/package.json"
 
-# Let npm parse its own arguments. Only repair a launcher it actually replaced.
+# Leave local installs and unmanaged launchers alone.
 global=false
 install=false
 for arg in "$@"; do
@@ -19,13 +22,20 @@ for arg in "$@"; do
         --) break ;;
     esac
 done
-if ! "$global" || ! "$install" || [[ ! "$codex" -ef "$prefix/share/codex-inline/inline.mjs" ]]; then
+if ! "$global" || ! "$install" || [[ ! "$codex" -ef "$launcher" ]]; then
     exec "$npm" "$@"
 fi
 
+# A global update can replace the package while keeping our bin symlink.
+before=
+if [[ -r "$manifest" ]]; then before=$(<"$manifest"); fi
 status=0
 "$npm" "$@" || status=$?
-if [[ "$codex" -ef "$native" ]]; then
+if [[ "$codex" -ef "$native" ]] ||
+   [[ "$codex" -ef "$launcher" && -x "$native" && -r "$manifest" && "$before" != "$(<"$manifest")" ]]; then
     "$prefix/bin/codex-update" --no-upgrade --prefix "$prefix" || exit 1
+elif [[ "$codex" -ef "$launcher" && -x "$native" && "$prefix/bin/npm" -ef "$npm" ]]; then
+    # Updating npm itself can restore its original npm-cli.js symlink.
+    "$prefix/bin/codex-update" --launchers-only --prefix "$prefix" || exit 1
 fi
 exit "$status"

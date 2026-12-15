@@ -10,7 +10,6 @@ import re
 import subprocess
 import sys
 import tempfile
-from PIL import Image, ImageOps
 
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home()/'.cache')))/'codex-inline/render'
 def valid_cell(cell):
@@ -40,7 +39,6 @@ def tmux_geometry():
     return None
 
 MEDIA_SCALE = 0.7
-Image.MAX_IMAGE_PIXELS = 16_000_000
 TEMPLATE = r'''\documentclass[journal]{IEEEtran}
 \usepackage{amsmath,amssymb}
 \usepackage[active,tightpage]{preview}
@@ -55,6 +53,12 @@ $\displaystyle %s$
 
 def run(args, **kwargs):
     return subprocess.run(args, check=True, timeout=12, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+
+def pillow():
+    # Geometry queries and cached media do not need the image codecs.
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = 16_000_000
+    return Image
 
 def prepare(kind, source, cols, cwd):
     cell = tmux_geometry() if os.environ.get('TMUX') else CELL
@@ -85,6 +89,7 @@ def prepare(kind, source, cols, cwd):
     directory=CACHE/key
     metadata=directory/'media.json'
     if metadata.exists(): return json.loads(metadata.read_text())
+    Image = pillow()
     directory.mkdir(parents=True,exist_ok=True)
     if kind=='math':
         with tempfile.TemporaryDirectory(prefix='codex-math-') as temporary:
@@ -94,6 +99,7 @@ def prepare(kind, source, cols, cwd):
             run(['pdftoppm','-singlefile','-r',str(round(180*cell[1]/16*MEDIA_SCALE)),'-png','math.pdf','math'],cwd=work)
             with Image.open(work/'math.png') as original: image=original.convert('RGB')
     else:
+        from PIL import ImageOps
         with Image.open(path) as original:
             image=ImageOps.exif_transpose(original).convert('RGBA')
             white=Image.new('RGBA',image.size,'white')
@@ -160,6 +166,7 @@ def paint(key,top,rows,tmux,cols=None):
     # font zoom or DPI changes. Crop to the visible columns before encoding.
     packet=directory/f'sixel-v3-{int(tmux)}-{top}-{rows}-{cols}-{cell[0]}-{cell[1]}.bin'
     if not packet.exists():
+        Image = pillow()
         with Image.open(directory/'image.png') as image:
             bottom=min(image.height,(top+rows)*source_cell[1])
             if bottom<=top*source_cell[1]: return b''
@@ -175,6 +182,7 @@ def paint(key,top,rows,tmux,cols=None):
             crop=crop.crop((0,0,cols*cell[0],height))
             data=encode_sixel(crop)
         temporary=directory/f'packet.{os.getpid()}.bin';temporary.write_bytes(data);temporary.replace(packet)
+        return data
     # Native Sixel lets tmux retain and position graphics with their pane.
     # Cursor save/move/restore is emitted by the Rust painter in the same stream.
     return packet.read_bytes()

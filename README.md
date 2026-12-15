@@ -111,13 +111,15 @@ patched executable, and restores the Codex launcher. For the standard user-local
 npm installation, `npm install -g @openai/codex` and `npm update -g @openai/codex`
 also restore the patch automatically. See [how the npm hook works](codex/inline/README.md#npm-updates).
 `oh-my-zsh/apps-local-install.sh`, the Ubuntu installer, and `dotupdate` use
-this same updater. Building requires Python 3, Git, Rust/Cargo (`rustup`),
+this same updater. Building requires Python 3, Git, Rust 1.88+ and Cargo (`rustup`),
 Node.js 20+, npm, and native build tools. Display math additionally uses Pillow,
 `pdflatex` (with `IEEEtran`, `amsmath`, `amssymb`, and `preview`), and `pdftoppm`.
 
-`symlink.sh` sets up account sharing and installs the launchers when Codex
-is already available. See [image/math setup](codex/inline/README.md) for optional
-rendering dependencies and SSH deployment.
+`symlink.sh` links the account configs and installs the Rust launcher when
+Codex and Cargo are available. Use `codex accounts add` to sign in to more
+workspaces and `codex accounts import` to enable shared history.
+See [the launcher guide](codex/inline/README.md) for account selection,
+optional rendering dependencies and SSH deployment.
 
 For a single account, authenticate on a new machine with:
 

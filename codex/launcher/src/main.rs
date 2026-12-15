@@ -1,0 +1,285 @@
+mod accounts;
+mod args;
+mod server;
+
+use anyhow::{Context, Result, bail, ensure};
+use args::Mode;
+use serde_json::Value;
+use std::{
+    env, fs,
+    io::{self, IsTerminal},
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tokio::{process, time::timeout};
+
+struct Launcher {
+    home: PathBuf,
+    root: PathBuf,
+    dir: PathBuf,
+    package: PathBuf,
+    native: PathBuf,
+    version: String,
+}
+
+fn terminal() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+fn read_json(path: &Path) -> Value {
+    fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+// Resolve symlinks before exec so the CLI sees the correct package and code-mode host.
+fn runtime(link: &Path, version: &str, history: bool) -> Option<PathBuf> {
+    let bin = link.canonicalize().ok()?;
+    let root = bin.parent()?.parent()?;
+    if !executable(&bin)
+        || (history && !root.join("shared-history").is_file())
+        || read_json(&root.join("codex-package.json"))["version"] != version
+        || !["bin", "codex-resources"]
+            .iter()
+            .any(|d| executable(&root.join(d).join("codex-code-mode-host")))
+    {
+        return None;
+    }
+    Some(bin)
+}
+
+fn set_home(cmd: &mut Command, home: &Path) {
+    cmd.env("CODEX_HOME", home)
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("CODEX_INLINE_HISTORY_HOME");
+}
+
+impl Launcher {
+    fn new() -> Result<Self> {
+        let home = env::home_dir().context("Cannot find home directory")?;
+        let root = home.join(".codex");
+        let dir = env::current_exe()?
+            .canonicalize()?
+            .parent()
+            .context("Missing launcher directory")?
+            .to_owned();
+        let native = dir.join("../../bin/codex-native");
+        let package = native
+            .canonicalize()
+            .unwrap_or_else(|_| native.clone())
+            .parent()
+            .and_then(Path::parent)
+            .context("Missing Codex package")?
+            .to_owned();
+        let version = read_json(&package.join("package.json"))["version"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let native = runtime(&dir.join("native"), &version, false).unwrap_or(native);
+        Ok(Self {
+            home,
+            root,
+            dir,
+            package,
+            native,
+            version,
+        })
+    }
+
+    fn native(&self) -> Command {
+        let mut cmd = Command::new(&self.native);
+        if self.native.ends_with("codex") {
+            cmd.env("CODEX_MANAGED_BY_NPM", "1")
+                .env("CODEX_MANAGED_PACKAGE_ROOT", &self.package)
+                .env_remove("CODEX_MANAGED_BY_BUN")
+                .env_remove("CODEX_MANAGED_BY_PNPM")
+                .env_remove("CODEX_MANAGED_BY_VITE_PLUS");
+        }
+        cmd
+    }
+
+    fn for_account(&self, dir: &Path) -> process::Command {
+        let mut cmd = self.native();
+        set_home(&mut cmd, dir);
+        let mut cmd = process::Command::from(cmd);
+        cmd.kill_on_drop(true);
+        cmd
+    }
+
+    fn cache_dir(&self) -> PathBuf {
+        env_path("XDG_CACHE_HOME")
+            .unwrap_or_else(|| self.home.join(".cache"))
+            .join("codex-inline")
+    }
+
+    fn patched(&self, history: bool) -> Option<PathBuf> {
+        let link = self
+            .cache_dir()
+            .join("active")
+            .join(format!("codex-{}", self.version));
+        if let Some(bin) = runtime(&link, &self.version, history) {
+            return Some(bin);
+        }
+        // Old installations may have a complete release but no active link yet.
+        let mut lookup = Command::new("python3");
+        lookup
+            .arg(self.dir.join("update.py"))
+            .arg("--native")
+            .arg(&self.native)
+            .arg("--cached-only");
+        if history {
+            lookup.arg("--shared-history");
+        }
+        let out = lookup.stderr(Stdio::inherit()).output().ok()?;
+        let path = PathBuf::from(std::str::from_utf8(&out.stdout).ok()?.trim());
+        (out.status.success() && path.is_file()).then_some(path)
+    }
+
+    async fn command(&self, history: bool, media: bool) -> Result<Command> {
+        let media = media && env::var("CODEX_INLINE_MEDIA").as_deref() != Ok("0");
+        if !history && !media {
+            return Ok(self.native());
+        }
+        let Some(bin) = self.patched(history) else {
+            if history {
+                bail!("Shared history requires the patched CLI. Run codex-update --no-upgrade.")
+            }
+            eprintln!(
+                "[codex-inline] 패치를 사용할 수 없어 npm 원본 CLI로 실행합니다. codex-update로 적용할 수 있습니다."
+            );
+            return Ok(self.native());
+        };
+        let mut cmd = Command::new(bin);
+        cmd.env("CODEX_MANAGED_BY_NPM", "1");
+        if media {
+            cmd.env("CODEX_INLINE_MEDIA", "1")
+                .env("CODEX_INLINE_RENDERER", self.dir.join("render.py"));
+            if env_path("TMUX").is_some() {
+                if let Some((w, h)) = tmux_cell().await {
+                    cmd.env("CODEX_INLINE_CELL_WIDTH", w)
+                        .env("CODEX_INLINE_CELL_HEIGHT", h);
+                } else {
+                    eprintln!(
+                        "[codex-inline] 이 tmux pane의 네이티브 Sixel 지원/셀 크기를 확인할 수 없어 문자 렌더링을 사용합니다."
+                    );
+                    cmd.env("CODEX_INLINE_MEDIA", "0")
+                        .env_remove("CODEX_INLINE_RENDERER");
+                }
+            }
+        }
+        Ok(cmd)
+    }
+
+    async fn run(&self) -> Result<()> {
+        let mut raw: Vec<_> = env::args_os().skip(1).collect();
+        let shared = self.root.join(".shared-history").is_file();
+        if raw.first().is_some_and(|s| s == "chats")
+            && (raw.len() == 1 || (raw.len() == 2 && raw[1] == "--last"))
+        {
+            raw[0] = "resume".into();
+        }
+        let args: Vec<_> = raw.iter().map(|s| s.to_str().unwrap_or_default()).collect();
+        let (mut name, args) = match args.as_slice() {
+            ["accounts", rest @ ..] => return self.accounts(rest).await,
+            ["chats", rest @ ..] => return self.chats(rest, shared).await,
+            ["--account", account, rest @ ..] => (Some(*account), rest),
+            ["--account"] => bail!("Usage: codex --account EMAIL[:PLAN] [COMMAND]"),
+            [first, rest @ ..] if first.starts_with("--account=") => (Some(&first[10..]), rest),
+            args => (None, args),
+        };
+        let mode = Mode::parse(args);
+        let inherited = env_path("CODEX_HOME");
+        if name.is_none() && shared && mode.interactive && inherited.is_none() {
+            name = Some("auto");
+        }
+        if name == Some("auto") {
+            ensure!(shared, "Enable shared history with codex accounts import.");
+            ensure!(mode.auto, "Choose a named account for this command.");
+        }
+        let account = match name {
+            Some(selector) => self.select(selector, args).await?,
+            None => inherited.unwrap_or_else(|| self.root.clone()),
+        };
+        let account = std::path::absolute(account)?;
+        let history = shared
+            && mode.history
+            && (name == Some("auto")
+                || account == self.root
+                || self
+                    .homes()?
+                    .iter()
+                    .any(|(_, dir)| std::path::absolute(dir).is_ok_and(|d| d == account)));
+        let mut cmd = self
+            .command(history, mode.interactive && terminal())
+            .await?;
+        if name.is_some() {
+            set_home(&mut cmd, &account);
+        }
+        if history {
+            let root = self.root.canonicalize()?;
+            cmd.env("CODEX_SQLITE_HOME", &root)
+                .env("CODEX_INLINE_HISTORY_HOME", &root);
+        }
+        cmd.args(mode.defaults(&self.dir, &account))
+            .args(&raw[raw.len() - args.len()..]);
+        Err(cmd.exec().into())
+    }
+}
+
+async fn tmux_cell() -> Option<(String, String)> {
+    let pane = env::var("TMUX_PANE").ok()?;
+    let digits = pane.strip_prefix('%')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut tmux = process::Command::new("tmux");
+    tmux.args([
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        "#{sixel_support}|#{client_termfeatures}|#{client_cell_width}|#{client_cell_height}",
+    ])
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
+    let out = timeout(Duration::from_secs(2), tmux.output())
+        .await
+        .ok()?
+        .ok()?;
+    let parts: Vec<_> = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .trim()
+        .split('|')
+        .collect();
+    let ["1", features, width, height] = parts.as_slice() else {
+        return None;
+    };
+    let valid = |s: &str| s.parse::<u8>().is_ok_and(|v| (4..=96).contains(&v));
+    (out.status.success()
+        && features.split(',').any(|f| f == "sixel")
+        && valid(width)
+        && valid(height))
+    .then(|| (width.to_string(), height.to_string()))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if let Err(e) = async { Launcher::new()?.run().await }.await {
+        eprintln!("[codex] {e:#}");
+        std::process::exit(1);
+    }
+}

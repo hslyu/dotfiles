@@ -8,12 +8,18 @@ python3 ~/dotfiles/codex/update.py
 codex-update
 # Apply local changes without upgrading the npm package:
 codex-update --no-upgrade
+# Rebuild just the launcher and refresh its support files:
+codex-update --launchers-only
 ```
 
 The updater downloads the requested npm release (`--version VERSION` is optional),
 builds or reuses the matching patched Codex, and restores the launcher.
-The launcher starts Codex directly with the selected account settings.
-New sessions in `codex`, `codex1`, and `codex2` use the latest available Sol
+The [Rust launcher](../launcher) selects the account, checks the local runtime
+and replaces itself with the CLI. With a matching installed runtime, startup
+and account queries run directly in Rust. The original npm entry point remains
+available as a fallback. Python handles installation, legacy cache lookup,
+explicit history imports and display math.
+New sessions launched through `codex` use the latest available Sol
 from each account's cached model list with high reasoning and Fast mode.
 The launcher reads `../defaults.toml` for the reasoning and service tier and
 uses its model when the account catalog has no newer Sol. This file is shared
@@ -23,9 +29,9 @@ Launching a session only checks the cache; builds run through the updater.
 The last installed build remains active while sources are edited or rebuilt.
 Each build applies a fixed source snapshot. The updater activates it only after
 placing the patched CLI and the matching npm runtime, including
-`codex-code-mode-host`, in the same versioned package. Incomplete caches use
-the native CLI until the updater can assemble a complete package.
-Python 3, Git, Rust/Cargo (`rustup`), Node.js 20+, npm and native build tools
+`codex-code-mode-host`, in the same versioned package. The native CLI remains
+available as `codex-native`.
+Python 3, Git, Rust 1.88+ and Cargo (`rustup`), Node.js 20+, npm and native build tools
 (a C/C++ compiler, CMake and pkg-config) are required for a fresh build.
 The updater installs the Rust toolchain required by the Codex source when needed.
 Display math requires Pillow, `pdflatex` with `IEEEtran`, `amsmath`, `amssymb`
@@ -38,6 +44,52 @@ sudo apt-get install python3-pil texlive-latex-extra texlive-publishers poppler-
 Missing math dependencies leave the upstream text-math fallback available.
 Restart Codex after an update.
 
+The updater builds the launcher separately with its checked-in Cargo lockfile.
+`--launchers-only` needs Cargo and keeps the active Codex build. To run the
+launcher tests from the repository root, use
+`cargo test --locked --manifest-path codex/launcher/Cargo.toml`.
+
+## Accounts and saved chats
+
+```sh
+codex accounts                               # Show logins, remaining usage and resets
+codex accounts add                           # Sign in repeatedly, then press Ctrl+C to finish
+codex accounts import                        # Import existing local chats into ~/.codex
+codex resume                                 # Open the native picker across accounts and folders
+codex resume --last                          # Resume the most recently updated chat
+codex --account user@example.org resume      # Select a login by email
+codex --account user@example.org:sci resume  # Select a workspace for a shared email
+codex --account auto resume                  # Select an eligible login at launch
+codex chats --list --archived                # Print archived chats
+codex --account other login --device-auth    # Register another account
+```
+
+Use the first column of `codex accounts` as the selector. When an email occurs
+more than once the launcher adds the plan, then the local name if needed.
+The launcher uses `snu` for `~/.codex`, `research` for `~/.codex1`, and
+`personal` for `~/.codex-personal`. Existing scripts can still use the old names.
+New accounts get a private home under `~/.codex/accounts/NAME`. Each login keeps
+its own credentials and settings. `codex accounts add` names each successful login
+using the workspace or plan. Press Ctrl+C at the next device prompt to finish.
+The launcher skips an existing combination of user and workspace.
+`codex accounts import` copies chats into
+`~/.codex` and preserves the source homes. Run it again after any sessions from
+before the import finish to pick up their latest turns. Use `/resume` within a
+running session to open the same picker. Use `codex resume --include-non-interactive`
+to include background and scripted sessions. `--account auto` selects a login
+once at launch from accounts whose usage status the server confirms. With shared
+history enabled, local interactive sessions including `codex` and `codex resume`
+use automatic selection by default. An explicit `--account` or `CODEX_HOME`
+selects a specific login. The conversation uses that login until the CLI exits.
+
+Automatic selection checks live usage for each account in parallel before
+opening the terminal UI. It skips the separate account lookup when the saved
+email and plan are still current. These labels are cached for up to 24 hours in
+owner-only files under `$XDG_CACHE_HOME/codex-inline/account-labels` (by default
+`~/.cache/codex-inline/account-labels`). Changes to the login file, account
+config or reported plan trigger a fresh lookup. Run `codex accounts` to refresh
+all labels. Usage limits and credentials are never stored in this cache.
+
 ## npm updates
 
 When `~/.local/bin/npm` is the standard symlink to the same prefix's
@@ -46,7 +98,7 @@ When `~/.local/bin/npm` is the standard symlink to the same prefix's
 CLI stays in place. System npm and existing custom launchers are left alone.
 
 Run `npm install -g @openai/codex` or `npm update -g @openai/codex` as usual.
-If npm replaces the managed Codex launcher with the native CLI, the hook runs
+When npm updates the package or replaces its launcher, the hook runs
 `codex-update --no-upgrade` for the same prefix. A new version may take several
 minutes to compile. Restart Codex when the command completes. Local installs and
 unrelated npm commands pass through. The updater calls npm directly to avoid

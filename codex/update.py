@@ -101,6 +101,7 @@ def install_runtime(runtime,candidate,destination,version,*,reuse=False):
             shutil.copy2(candidate,binary)
         if not runtime_ready(binary,version):
             raise RuntimeError('Staged Codex runtime is incomplete')
+        (staged/'shared-history').touch()
         previous=temporary/'previous'
         if root.exists():
             root.replace(previous)
@@ -149,6 +150,31 @@ def toolchain(source,log):
     return required[1]
 
 
+def build(version, revision, files):
+    logfile=CACHE/f'build-{version}-{revision}.log'
+    print(f'[codex-inline] Building Codex {version}; log: {logfile}',file=sys.stderr,flush=True)
+    try:
+        with logfile.open('w') as log:
+            source=CACHE/'sources'/f'{version}-{revision}'
+            if source.exists():shutil.rmtree(source)
+            source.parent.mkdir(parents=True,exist_ok=True)
+            run(['git','clone','--depth','1','--filter=blob:none','--branch',f'rust-v{version}',
+                 'https://github.com/openai/codex.git',str(source)],stdout=log,stderr=log)
+            # Apply a fixed snapshot even if dotfiles are edited while
+            # this build runs. Never label older code with a new hash.
+            with tempfile.TemporaryDirectory(prefix='patch-',dir=CACHE) as temporary:
+                snapshot=Path(temporary)
+                for name,content in files.items():(snapshot/name).write_bytes(content)
+                run([sys.executable,str(snapshot/'patch.py'),str(source)],stdout=log,stderr=log)
+            rust=toolchain(source,log)
+            env=dict(os.environ,CARGO_TARGET_DIR=str(CACHE/'target'))
+            run(['cargo','+'+rust,'build','--profile','dev-small','-p','codex-cli','--bin','codex',
+                 '-j',str(min(os.cpu_count() or 2,12))],cwd=source/'codex-rs',env=env,stdout=log,stderr=log)
+            return CACHE/'target/dev-small/codex'
+    except Exception as error:
+        raise RuntimeError(f'Patch/build failed; installed npm CLI is intact. See {logfile}') from error
+
+
 def prepare(native,adopt=None,*,cached_only=False,adopt_fingerprint=None):
     version=native_version(native)
     active=CACHE/'active'/f'codex-{version}'
@@ -170,33 +196,12 @@ def prepare(native,adopt=None,*,cached_only=False,adopt_fingerprint=None):
         legacy=CACHE/'bin'/release
         if adopt:
             candidate=Path(adopt).resolve(strict=True)
-            if native_version(str(candidate))!=version:raise RuntimeError('Build version differs from npm version')
         elif executable(legacy):
             candidate=legacy
         else:
-            logfile=CACHE/f'build-{version}-{revision}.log'
-            print(f'[codex-inline] Building Codex {version}; log: {logfile}',file=sys.stderr,flush=True)
-            with logfile.open('w') as log:
-                try:
-                    source=CACHE/'sources'/f'{version}-{revision}'
-                    if source.exists():shutil.rmtree(source)
-                    source.parent.mkdir(parents=True,exist_ok=True)
-                    run(['git','clone','--depth','1','--filter=blob:none','--branch',f'rust-v{version}',
-                         'https://github.com/openai/codex.git',str(source)],stdout=log,stderr=log)
-                    # Apply a fixed snapshot even if dotfiles are edited while
-                    # this build runs. Never label older code with a new hash.
-                    with tempfile.TemporaryDirectory(prefix='patch-',dir=CACHE) as temporary:
-                        snapshot=Path(temporary)
-                        for name,content in files.items():(snapshot/name).write_bytes(content)
-                        run([sys.executable,str(snapshot/'patch.py'),str(source)],stdout=log,stderr=log)
-                    rust=toolchain(source,log)
-                    env=dict(os.environ,CARGO_TARGET_DIR=str(CACHE/'target'))
-                    run(['cargo','+'+rust,'build','--profile','dev-small','-p','codex-cli','--bin','codex',
-                         '-j',str(min(os.cpu_count() or 2,12))],cwd=source/'codex-rs',env=env,stdout=log,stderr=log)
-                    candidate=CACHE/'target/dev-small/codex'
-                    if native_version(str(candidate))!=version:raise RuntimeError('Build version verification failed')
-                except Exception as error:
-                    raise RuntimeError(f'Patch/build failed; installed npm CLI is intact. See {logfile}') from error
+            candidate = build(version, revision, files)
+        if native_version(str(candidate)) != version:
+            raise RuntimeError('Build version differs from npm version')
         install_runtime(runtime,candidate,destination,version,reuse=candidate==legacy)
         return destination
 
@@ -230,27 +235,44 @@ def find_native(prefix):
 
 
 def restore_codex(prefix):
-    launcher=prefix/'share/codex-inline/inline.mjs'
-    if launcher.is_file(): atomic_link(launcher,prefix/'bin/codex')
+    for name in ('launcher', 'inline.mjs'):
+        launcher=prefix/'share/codex-inline'/name
+        if executable(launcher):
+            atomic_link(launcher,prefix/'bin/codex')
+            return
 
 
-def install_script(source,destination):
-    with tempfile.NamedTemporaryFile(prefix='.inline-',dir=destination.parent,delete=False) as temporary:
-        temporary_path=Path(temporary.name)
-        try:
-            temporary.write(source.read_bytes())
-            temporary.close()
-            temporary_path.chmod(0o755)
-            temporary_path.replace(destination)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+def build_launcher():
+    source=HERE.parent/'launcher'
+    target=CACHE/'launcher-target'
+    cargo=shutil.which('cargo') or Path.home()/'.cargo/bin/cargo'
+    if not executable(Path(cargo)):
+        raise RuntimeError('Rust/Cargo is required to build the Codex launcher')
+    run([cargo,'build','--release','--locked','--quiet','--target-dir',target],cwd=source)
+    return target/'release/codex-launcher'
 
 
-def install(prefix,native):
+def install_file(source,destination):
+    with tempfile.TemporaryDirectory(prefix='.inline-', dir=destination.parent) as directory:
+        staged = Path(directory)/destination.name
+        shutil.copyfile(source, staged)
+        staged.chmod(0o755)
+        staged.replace(destination)
+
+
+def install(prefix,native,launcher):
     inline=prefix/'share/codex-inline'
     inline.mkdir(parents=True,exist_ok=True)
-    install_script(HERE/'inline.mjs',inline/'inline.mjs')
+    install_file(HERE/'history.py',inline/'history.py')
     atomic_link(native,prefix/'bin/codex-native')
+    # Keep the original npm command as a fallback for unfamiliar package layouts.
+    try:
+        version=json.loads((Path(native).parent.parent/'package.json').read_bytes())['version']
+        runtime=native_runtime(native,version)
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError):
+        (inline/'native').unlink(missing_ok=True)
+    else:
+        atomic_link(runtime/'bin/codex',inline/'native')
     for account in ('codex1','codex2','codex-personal'):
         atomic_link(HERE.parent/account,prefix/'bin'/account)
     # Keep the old renderer path valid for TUI clients that are still running.
@@ -258,16 +280,17 @@ def install(prefix,native):
     atomic_link(HERE.parent/'defaults.toml',inline/'defaults.toml')
     atomic_link(Path(__file__).resolve(),inline/'update.py')
     atomic_link(Path(__file__).resolve(),prefix/'bin/codex-update')
+    install_file(launcher,inline/'launcher')
     restore_codex(prefix)
     # Leave system npm, version managers and third-party launchers alone.
     npm=prefix/'bin/npm'
     cli=prefix/'lib/node_modules/npm/bin/npm-cli.js'
     hook=inline/'npm-codex'
     if npm.is_symlink() and executable(cli) and npm.resolve() in (cli.resolve(),hook):
-        install_script(HERE.parent/'npm-codex',hook)
+        install_file(HERE.parent/'npm-codex',hook)
         atomic_link(hook,npm)
     # One-time migration from copied build sources.
-    obsolete=[inline/name for name in ['manage.py','patch.py','inline_media.rs',
+    obsolete=[inline/name for name in ['inline.mjs','accounts.mjs','manage.py','patch.py','inline_media.rs',
         'inline_kitty.rs','inline_raster.rs','raster.Cargo.toml']]
     existing=[path for path in obsolete if path.exists() or path.is_symlink()]
     if existing:
@@ -279,18 +302,22 @@ def install(prefix,native):
     if bytecode.is_dir() and not bytecode.is_symlink(): shutil.rmtree(bytecode)
 
 
-def update(prefix,version='latest',*,no_upgrade=False,adopt=None,adopt_fingerprint=None):
+def update(prefix, version='latest', *, no_upgrade=False, launchers_only=False,
+           adopt=None, adopt_fingerprint=None):
     CACHE.mkdir(parents=True,exist_ok=True)
     prefix=prefix.expanduser().resolve()
     with (CACHE/'update.lock').open('w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         try:
-            if not no_upgrade:
+            launcher=build_launcher()
+            if not no_upgrade and not launchers_only:
                 npm=npm_command(prefix)
                 run([str(npm),'install','--global',f'@openai/codex@{version}',
                      '--prefix',str(prefix)])
             native=find_native(prefix)
-            install(prefix,native)
+            install(prefix,native,launcher)
+            if launchers_only:
+                return
             binary=prepare(native,adopt,adopt_fingerprint=adopt_fingerprint)
             sync_linux_target(binary)
             atomic_link(binary,CACHE/'active'/f'codex-{native_version(native)}')
@@ -305,27 +332,27 @@ def main():
     parser.add_argument('--prefix',type=Path,default=Path.home()/'.local')
     parser.add_argument('--version',default='latest',help='Codex version to install (default: latest)')
     parser.add_argument('--no-upgrade',action='store_true',help='Apply the patch to the installed Codex without running npm')
-    parser.add_argument('--launchers-only',action='store_true',help='Install launchers for the installed Codex without building')
+    parser.add_argument('--launchers-only',action='store_true',help='Build and install the Rust launcher without rebuilding Codex')
     parser.add_argument('--native',help=argparse.SUPPRESS)
     parser.add_argument('--adopt',help=argparse.SUPPRESS)
     parser.add_argument('--adopt-fingerprint',help=argparse.SUPPRESS)
     parser.add_argument('--cached-only',action='store_true',help=argparse.SUPPRESS)
+    parser.add_argument('--shared-history',action='store_true',help=argparse.SUPPRESS)
     args=parser.parse_args()
-    if args.launchers_only:
-        prefix=args.prefix.expanduser().resolve()
-        CACHE.mkdir(parents=True,exist_ok=True)
-        with (CACHE/'update.lock').open('w') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            install(prefix,find_native(prefix))
-    elif args.native:
+    if args.shared_history and not (args.native and args.cached_only):
+        parser.error('--shared-history requires --native and --cached-only')
+    if args.native and not args.launchers_only:
         destination=prepare(args.native,args.adopt,cached_only=args.cached_only,adopt_fingerprint=args.adopt_fingerprint)
+        if args.shared_history and destination and not (destination.parent.parent/'shared-history').is_file():
+            raise SystemExit(2)
         if destination is not None:print(destination)
         elif args.cached_only:raise SystemExit(2)
     else:
-        if args.cached_only:parser.error('--cached-only requires --native')
-        destination=update(args.prefix,args.version,no_upgrade=args.no_upgrade,
+        if args.cached_only and not args.launchers_only:parser.error('--cached-only requires --native')
+        destination=update(args.prefix,args.version,no_upgrade=args.no_upgrade,launchers_only=args.launchers_only,
                            adopt=args.adopt,adopt_fingerprint=args.adopt_fingerprint)
-        print(f'[codex-update] Ready: {destination}\nRestart Codex to load the update.')
+        if destination:
+            print(f'[codex-update] Ready: {destination}\nRestart Codex to load the update.')
 
 
 if __name__=='__main__':

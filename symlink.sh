@@ -85,7 +85,11 @@ linux-gnu*)
 esac
 
 if [[ -x "$HOME/.local/lib/node_modules/@openai/codex/bin/codex.js" ]]; then
-	python3 "${CURRENT_DIR}/codex/update.py" --launchers-only
+	if command -v cargo >/dev/null || [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+		python3 "${CURRENT_DIR}/codex/update.py" --launchers-only
+	else
+		echo "[dotfiles] Install Rust before running codex/update.py. Keeping the existing Codex launcher."
+	fi
 fi
 
 echo "[dotfiles] Symlinks created."

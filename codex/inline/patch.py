@@ -2,13 +2,14 @@
 """Patch existing Markdown and terminal render paths, without adding commands."""
 from pathlib import Path
 import re
+import shutil
 import sys
 
 def apply(root):
     root=Path(root)/'codex-rs/tui/src'
     edits={}
     def change(name,old,new):
-        text=edits.get(name,(root/name).read_text())
+        text = edits[name] if name in edits else (root / name).read_text()
         if text.count(old)!=1: raise RuntimeError(f'Incompatible Codex source: {name}: {old[:70]!r}')
         edits[name]=text.replace(old,new,1)
     # dev-small keeps large async futures unoptimized; task attachment can
@@ -18,15 +19,14 @@ def apply(root):
     change('../../Cargo.toml','members = [','members = [\n    "inline-raster",')
     change('../../Cargo.toml','[profile.dev-small]','[profile.dev-small.package.codex-inline-raster]\nopt-level = 3\n\n[profile.dev-small.package.image]\nopt-level = 3\n\n[profile.dev-small.package.zune-jpeg]\nopt-level = 3\n\n[profile.dev-small.package.zune-core]\nopt-level = 3\n\n[profile.dev-small]')
     change('../Cargo.toml','[dependencies]','[dependencies]\ncodex-inline-raster = { path = "../inline-raster" }')
-    change('lib.rs','mod custom_terminal;','mod inline_raster;\nmod inline_media;\nmod custom_terminal;')
-    change('lib.rs','mod custom_terminal;','mod frame_output;\nmod custom_terminal;')
+    change('lib.rs','mod custom_terminal;','mod inline_raster;\nmod inline_media;\nmod frame_output;\nmod custom_terminal;')
     change('tui.rs','pub type Terminal = CustomTerminal<CrosstermBackend<Stdout>>;',
            'pub type Terminal = CustomTerminal<CrosstermBackend<crate::frame_output::FrameWriter<Stdout>>>;')
     change('tui.rs','fn cursor_position_with_crossterm(backend: &mut CrosstermBackend<Stdout>) -> Position {',
            'fn cursor_position_with_crossterm(backend: &mut CrosstermBackend<crate::frame_output::FrameWriter<Stdout>>) -> Position {')
     # Both terminal constructors share the same stdout type. Outside a draw,
     # queries and startup/exit operations retain their normal immediate flush.
-    text=edits.get('tui.rs',(root/'tui.rs').read_text())
+    text = edits['tui.rs']
     expected='CrosstermBackend::new(stdout())'
     if text.count(expected)!=2: raise RuntimeError('Incompatible terminal constructors')
     edits['tui.rs']=text.replace(expected,'CrosstermBackend::new(crate::frame_output::FrameWriter::new(stdout()))')
@@ -153,16 +153,120 @@ def apply(root):
             ropen=ropen.replace('(doc.source, Some(doc.path.parent()?))',
                 'let DocumentSource::File { thread, .. } = doc.source else { return None; };\n            (thread, Some(doc.path.parent()?))')
         (root/'app/ropen.rs').write_text(ropen)
+    patch_shared_history(root, change)
     patch_terminal(root, change)
     for name,text in edits.items(): (root/name).write_text(text)
-    (root/'frame_output.rs').write_text((Path(__file__).parent/'frame_output.rs').read_text())
-    (root/'inline_media.rs').write_text((Path(__file__).parent/'inline_media.rs').read_text())
-    (root/'inline_kitty.rs').write_text((Path(__file__).parent/'inline_kitty.rs').read_text())
+    for name in ('frame_output.rs', 'inline_media.rs', 'inline_kitty.rs'):
+        shutil.copyfile(Path(__file__).parent / name, root / name)
     (root/'inline_raster.rs').write_text('pub(crate) use codex_inline_raster::*;\n')
     raster=root/'../../inline-raster'
     (raster/'src').mkdir(parents=True,exist_ok=True)
     (raster/'Cargo.toml').write_text((Path(__file__).parent/'raster.Cargo.toml').read_text())
     (raster/'src/lib.rs').write_text((Path(__file__).parent/'inline_raster.rs').read_text())
+
+
+def patch_shared_history(root, change):
+    # Use the resolved SQLite root for rollout files and locks when opted in.
+    change('../../core/src/rollout.rs', '''impl codex_rollout::RolloutConfigView for Config {
+    fn codex_home(&self) -> &std::path::Path {
+        self.codex_home.as_path()
+    }''', '''impl Config {
+    pub fn shared_history_home(&self) -> Option<&std::path::Path> {
+        let history = self.sqlite_config().home();
+        (std::env::var_os("CODEX_INLINE_HISTORY_HOME").as_deref() == Some(history.as_os_str()))
+            .then_some(history)
+    }
+
+    pub fn history_home(&self) -> &std::path::Path {
+        self.shared_history_home()
+            .unwrap_or(self.codex_home.as_path())
+    }
+}
+
+impl codex_rollout::RolloutConfigView for Config {
+    fn codex_home(&self) -> &std::path::Path {
+        self.history_home()
+    }''')
+    builder = '../../core/src/thread_store_builder.rs'
+    change(builder, 'let codex_home = config.codex_home.to_path_buf();',
+           'let codex_home = config.history_home().to_path_buf();')
+    change(builder, '                        config.codex_home.to_path_buf(),',
+           '                        config.history_home().to_path_buf(),')
+    processor = '../../app-server/src/request_processors/thread_processor.rs'
+    change(processor, '                            &self.config.codex_home,',
+           '                            self.config.history_home(),')
+
+    # A background server for another login may predate the shared-root setting.
+    startup = 'startup_orchestration.rs'
+    cloud = '\n        && !cli.cloud.enabled' if 'cli.cloud.enabled' in (root/startup).read_text() else ''
+    marker = '    let mut launch_loader_overrides = loader_overrides.clone();'
+    change(startup, marker, '''    if explicit_remote_endpoint.is_none()''' + cloud + '''
+        && std::env::var_os("CODEX_INLINE_HISTORY_HOME")
+            .is_some_and(|history| history.as_os_str() != codex_home.as_os_str())
+    {
+        cli.no_daemon = true;
+    }
+''' + '\n' + marker)
+
+    # Only local picker requests opt out of account-scoped discovery.
+    picker = 'resume_picker.rs'
+    change(picker, '    let has_multiple_backends = app_servers.len() > 1;',
+           '''    let show_all = show_all
+        || (!uses_remote_filesystem && config.shared_history_home().is_some());
+    let has_multiple_backends = app_servers.len() > 1;''')
+    change(picker, '                    let params = thread_list_params(',
+           '                    let mut params = thread_list_params(')
+    change(picker, '                    let page = tokio::select! {',
+           '''                    if !uses_remote_filesystem
+                        && !app_server.uses_remote_workspace()
+                        && config.as_ref().is_some_and(|config| config.shared_history_home().is_some())
+                    {
+                        params.current_account_only = false;
+                    }
+                    let page = tokio::select! {''')
+
+    lookup = 'discover_threads' if '.discover_threads(latest_session_lookup_params(' in (root/'lib.rs').read_text() else 'thread_list'
+    change('lib.rs', f'''        let response = app_server
+            .{lookup}(latest_session_lookup_params(
+                model_providers.clone(),
+                cwd_filter,
+                include_non_interactive,
+                lookup_mode,
+            ))
+            .await;''', f'''        let mut params = latest_session_lookup_params(
+            model_providers.clone(),
+            cwd_filter,
+            include_non_interactive,
+            lookup_mode,
+        );
+        if !uses_remote_workspace && config.shared_history_home().is_some() {{
+            params.current_account_only = false;
+        }}
+        let response = app_server.{lookup}(params).await;''')
+    change('lib.rs', '    } else if cli.resume_last {\n        let filter_cwd = latest_session_cwd_filter(',
+           '''    } else if cli.resume_last {
+        let show_all = cli.resume_show_all
+            || (!uses_remote_workspace && config.shared_history_home().is_some());
+        let filter_cwd = latest_session_cwd_filter(''')
+    change('lib.rs', '            cli.resume_show_all,\n        );',
+           '            show_all,\n        );')
+    change('lib.rs', '''    Ok(named_session_lookup::lookup(
+        app_server,
+        config.codex_home.as_path(),''', '''    Ok(named_session_lookup::lookup(
+        app_server,
+        config.history_home(),''')
+    history = 'app_server_session/rollout_history.rs'
+    change(history, 'try_acquire_rollout_maintenance_lock(config.codex_home.as_path())',
+           'try_acquire_rollout_maintenance_lock(config.history_home())')
+    title = 'self.restore_saved_chat_title(config.codex_home.as_path(),'
+    if title in (root/history).read_text():
+        change(history, title, 'self.restore_saved_chat_title(config.history_home(),')
+
+    exec_src = '../../exec/src/lib.rs'
+    change(exec_src, '                        current_account_only: true,',
+           '                        current_account_only: config.shared_history_home().is_none(),')
+    change(exec_src, 'find_thread_meta_by_name_str(&config.codex_home,',
+           'find_thread_meta_by_name_str(config.history_home(),')
 
 
 def patch_pdf(change, document):
@@ -321,7 +425,8 @@ def patch_legacy_view_image(change):
 
 
 def patch_terminal(root, change):
-    modern='let mut images = std::mem::take(&mut frame.image_placements);' in (root/'custom_terminal.rs').read_text()
+    terminal = (root/'custom_terminal.rs').read_text()
+    modern = 'let mut images = std::mem::take(&mut frame.image_placements);' in terminal
     if modern:
         change('custom_terminal.rs', '    pub(crate) image_placements: Vec<crate::transcript_image::ImagePlacement>,',
                '    pub(crate) image_placements: Vec<crate::transcript_image::ImagePlacement>,\n    pub(crate) inline_viewports: Vec<crate::inline_media::Placement>,')
@@ -332,7 +437,6 @@ def patch_terminal(root, change):
     change('custom_terminal.rs','    current: usize,','    current: usize,\n    inline_media: Vec<crate::inline_media::Placement>,\n    inline_geometry: Option<crate::inline_media::Geometry>,')
     change('custom_terminal.rs','            current: 0,','            current: 0,\n            inline_media: Vec::new(),\n            inline_geometry: None,')
     change('custom_terminal.rs', '        // Attempt to restore the cursor state', '        crate::inline_media::cleanup(&mut self.backend);\n        // Attempt to restore the cursor state')
-    terminal=(root/'custom_terminal.rs').read_text()
     base='virtual_image_base' if 'self.virtual_image_base' in terminal else 'tmux_kitty_image_base'
     focus_anchor=('        let first_id = if let Some(base) = self.'+base+' {' if modern
                   else '        let changed = *retained_images != images;')

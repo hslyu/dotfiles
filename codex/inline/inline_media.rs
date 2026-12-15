@@ -674,6 +674,9 @@ impl Painter {
         redraw: bool,
     ) -> PreparedPaint {
         if let Some(context) = geometry.kitty.filter(|_| geometry.cached()) {
+            if !self.kitty.needs_refresh(context) && !redraw {
+                return PreparedPaint::Native(Vec::new());
+            }
             // Only moving text/graphics needs retirement. Replacing the same
             // Kitty placement is atomic and must not expose an empty image.
             let retired = if redraw && context.visible {

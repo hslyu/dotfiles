@@ -59,6 +59,9 @@ fn read_image(path: &Path) -> Option<RgbImage> {
     let orientation = decoder.orientation().ok()?;
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
+    if let image::DynamicImage::ImageRgb8(rgb) = image {
+        return Some(rgb);
+    }
     let rgba = image.into_rgba8();
     Some(RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
         let p = rgba.get_pixel(x, y).0;
@@ -69,6 +72,13 @@ fn read_image(path: &Path) -> Option<RgbImage> {
 }
 
 impl Metadata {
+    fn publish(&self, directory: &Path) -> Option<()> {
+        let mut json = tempfile::NamedTempFile::new_in(directory).ok()?;
+        json.write_all(&serde_json::to_vec(self).ok()?).ok()?;
+        json.persist(directory.join("media.json")).ok()?;
+        Some(())
+    }
+
     pub fn read(directory: &Path, key: &str) -> Option<Self> {
         if key.len() != 16 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
             return None;
@@ -157,9 +167,7 @@ fn prepare_cached_image_in(
     let mut encoded = tempfile::NamedTempFile::new_in(&directory).ok()?;
     std::io::copy(&mut std::fs::File::open(path).ok()?, &mut encoded).ok()?;
     encoded.persist(directory.join("image.jpg")).ok()?;
-    let mut json = tempfile::NamedTempFile::new_in(&directory).ok()?;
-    serde_json::to_writer(&mut json, &meta).ok()?;
-    json.persist(directory.join("media.json")).ok()?;
+    meta.publish(&directory)?;
     Some(meta)
 }
 
@@ -210,9 +218,7 @@ fn prepare_image_in(
     let mut png = tempfile::NamedTempFile::new_in(&directory).ok()?;
     canvas.write_to(&mut png, image::ImageFormat::Png).ok()?;
     png.persist(directory.join("image.png")).ok()?;
-    let mut json = tempfile::NamedTempFile::new_in(&directory).ok()?;
-    serde_json::to_writer(&mut json, &meta).ok()?;
-    json.persist(directory.join("media.json")).ok()?;
+    meta.publish(&directory)?;
     Some(meta)
 }
 
@@ -286,9 +292,7 @@ pub fn prepare_pdf_asset(source: &Path) -> Option<(Metadata, [u32; 2])> {
         rows: 1,
         cell: [8, 16],
     };
-    let mut json = tempfile::NamedTempFile::new_in(&folder).ok()?;
-    serde_json::to_writer(&mut json, &meta).ok()?;
-    json.persist(folder.join("media.json")).ok()?;
+    meta.publish(&folder)?;
     Some((meta, size))
 }
 
@@ -389,9 +393,7 @@ pub fn prepare_pdf_view(source: &Path, spec: PdfViewSpec) -> Option<Metadata> {
         rows: spec.rows,
         cell: spec.cell,
     };
-    let mut json = tempfile::NamedTempFile::new_in(&directory).ok()?;
-    serde_json::to_writer(&mut json, &meta).ok()?;
-    json.persist(directory.join("media.json")).ok()?;
+    meta.publish(&directory)?;
     Some(meta)
 }
 
@@ -434,28 +436,33 @@ fn indexed(image: &RgbImage) -> (Vec<[u8; 3]>, Vec<u8>) {
             index,
         })
         .collect();
-    let mut boxes = vec![bins];
+    // Only the two new boxes change their priority after each split.
+    let scored = |bins: Vec<Bin>| {
+        let mut lo = [255; 3];
+        let mut hi = [0; 3];
+        let mut count = 0_u64;
+        for bin in &bins {
+            count += u64::from(bin.count);
+            for c in 0..3 {
+                lo[c] = lo[c].min(bin.rgb[c]);
+                hi[c] = hi[c].max(bin.rgb[c]);
+            }
+        }
+        let channel = (0..3).max_by_key(|&c| hi[c] - lo[c]).unwrap_or(0);
+        let score = u64::from(hi[channel] - lo[channel]) * count;
+        (bins, channel, score, count)
+    };
+    let mut boxes = vec![scored(bins)];
     while boxes.len() < COLORS {
-        let candidate = boxes
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.len() > 1)
-            .map(|(i, b)| {
-                let ranges: [u8; 3] = std::array::from_fn(|c| {
-                    b.iter().map(|p| p.rgb[c]).max().unwrap_or(0)
-                        - b.iter().map(|p| p.rgb[c]).min().unwrap_or(0)
-                });
-                let channel = (0..3).max_by_key(|&c| ranges[c]).unwrap_or(0);
-                let count: u64 = b.iter().map(|p| u64::from(p.count)).sum();
-                (i, channel, u64::from(ranges[channel]) * count)
-            })
-            .max_by_key(|&(_, _, score)| score);
-        let Some((i, channel, _)) = candidate else {
+        let Some((i, _)) = boxes.iter().enumerate()
+            .filter(|(_, (bins, ..))| bins.len() > 1)
+            .max_by_key(|(_, (_, _, score, _))| *score)
+        else {
             break;
         };
-        let mut b = boxes.swap_remove(i);
+        let (mut b, channel, _, count) = boxes.swap_remove(i);
         b.sort_unstable_by_key(|p| p.rgb[channel]);
-        let half = b.iter().map(|p| u64::from(p.count)).sum::<u64>() / 2;
+        let half = count / 2;
         let mut weight = 0;
         let split = b
             .iter()
@@ -467,23 +474,22 @@ fn indexed(image: &RgbImage) -> (Vec<[u8; 3]>, Vec<u8>) {
             .unwrap_or(1)
             .clamp(1, b.len() - 1);
         let right = b.split_off(split);
-        boxes.push(b);
-        boxes.push(right);
+        boxes.push(scored(b));
+        boxes.push(scored(right));
     }
     let palette: Vec<[u8; 3]> = boxes
         .iter()
-        .map(|b| {
-            let count: u64 = b.iter().map(|p| u64::from(p.count)).sum();
+        .map(|(b, _, _, count)| {
             std::array::from_fn(|c| {
                 (b.iter()
                     .map(|p| u64::from(p.rgb[c]) * u64::from(p.count))
                     .sum::<u64>()
-                    / count.max(1)) as u8
+                    / (*count).max(1)) as u8
             })
         })
         .collect();
     let mut lookup = vec![0_u8; 32768];
-    for b in boxes.iter().flatten() {
+    for b in boxes.iter().flat_map(|(bins, ..)| bins) {
         lookup[b.index] = palette
             .iter()
             .enumerate()
@@ -527,7 +533,7 @@ impl Raster {
         if u64::from(width) * u64::from(height) > MAX_PIXELS {
             return None;
         }
-        let image = if meta.cell == cell && !direct {
+        let image = if image.dimensions() == (width, height) {
             image
         } else {
             image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)

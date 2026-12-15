@@ -1,5 +1,6 @@
 //! Client-side image storage. Only placement commands cross SSH on warm frames.
 use super::{Media, Placement, Source, pixel_span};
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -11,6 +12,7 @@ const QUERY_ID: u32 = 0xCD180001;
 const BUDGET: usize = 64 * 1024 * 1024;
 static CONFIRMED_CLIENT: AtomicU64 = AtomicU64::new(0);
 static SHOWING: AtomicBool = AtomicBool::new(false);
+static REFRESH: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(true);
 static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
@@ -363,6 +365,7 @@ pub(super) fn tick() {
     if SHOWING.load(Ordering::Relaxed)
         && let Some(wake) = WAKE.get()
     {
+        REFRESH.store(true, Ordering::Relaxed);
         wake();
     }
 }
@@ -391,22 +394,26 @@ pub(super) fn sync(writer: &mut impl Write, begin: bool) -> std::io::Result<()> 
     writer.write_all(&output)
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for b in bytes.chunks(3) {
-        let n = (u32::from(b[0]) << 16)
-            | (u32::from(*b.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*b.get(2).unwrap_or(&0));
-        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            result.push(if i > b.len() {
-                '='
-            } else {
-                TABLE[((n >> shift) & 63) as usize] as char
-            });
+// A full Kitty packet carries 4096 base64 characters. One tmux DCS keeps
+// other panes from interleaving chunks. Only the APC delimiters contain ESC.
+fn transmit(output: &mut Vec<u8>, id: u32, image: &[u8]) {
+    const CHUNK: usize = 3072;
+    let mut encoded = [0; 4096];
+    output.reserve(image.len().div_ceil(3) * 4 + image.len().div_ceil(CHUNK) * 16 + 64);
+    output.extend_from_slice(b"\x1bPtmux;");
+    write!(output, "\x1b\x1b_Ga=t,t=d,f=100,i={id},").expect("write to Vec");
+    let mut chunks = image.chunks(CHUNK);
+    while let Some(chunk) = chunks.next() {
+        let len = BASE64_STANDARD.encode_slice(chunk, &mut encoded).expect("bounded chunk");
+        let more = chunks.len() != 0;
+        output.extend_from_slice(if more { b"q=2,m=1;" } else { b"q=2,m=0;" });
+        output.extend_from_slice(&encoded[..len]);
+        output.extend_from_slice(b"\x1b\x1b\\");
+        if more {
+            output.extend_from_slice(b"\x1b\x1b_G");
         }
     }
-    result
+    output.extend_from_slice(b"\x1b\\");
 }
 
 fn delete(output: &mut Vec<u8>, id: u32, placement: Option<u32>, data: bool) {
@@ -486,6 +493,11 @@ impl Default for Cache {
     }
 }
 impl Cache {
+    // Replay placements on the observer's recovery tick, not every spinner frame.
+    pub(super) fn needs_refresh(&self, context: Context) -> bool {
+        REFRESH.swap(false, Ordering::Relaxed) || self.context != Some(context)
+    }
+
     pub(super) fn retire(&self, context: Context, next: &[Placement]) -> Vec<u8> {
         let mut output = Vec::new();
         if context.client == self.client {
@@ -523,11 +535,11 @@ impl Cache {
             return None;
         }
         let (width, height) = image::image_dimensions(&path).ok()?;
-        let png = std::fs::read(path).ok()?;
         let bytes = width as usize * height as usize * 4;
         if bytes > BUDGET {
             return None;
         }
+        let image = std::fs::read(path).ok()?;
         while self.bytes + bytes > BUDGET || self.assets.len() >= 64 {
             let oldest = self
                 .assets
@@ -544,27 +556,7 @@ impl Cache {
         }
         let id = self.next_id;
         self.next_id = (self.next_id & 0xfffff000) | ((self.next_id + 1) & 0xfff);
-        let encoded = base64(&png);
-        let chunks = encoded.as_bytes().chunks(4096);
-        let count = chunks.len();
-        let mut transaction = Vec::new();
-        for (index, chunk) in chunks.enumerate() {
-            let mut command = if index == 0 {
-                format!(
-                    "\x1b_Ga=t,t=d,f=100,i={id},q=2,m={};",
-                    u8::from(index + 1 < count)
-                )
-                .into_bytes()
-            } else {
-                format!("\x1b_Gq=2,m={};", u8::from(index + 1 < count)).into_bytes()
-            };
-            command.extend_from_slice(chunk);
-            command.extend_from_slice(b"\x1b\\");
-            transaction.extend_from_slice(&command);
-        }
-        // One tmux DCS keeps uploads from different panes from interleaving
-        // their Kitty continuation chunks on the same physical terminal.
-        passthrough(output, &transaction);
+        transmit(output, id, &image);
         self.bytes += bytes;
         self.assets.insert(
             key.into(),

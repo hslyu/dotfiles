@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
@@ -66,6 +66,7 @@ const ZOOM_LEVELS: &[u16] = &[25, 50, 75, 100, 125, 150, 200, 250, 300, 400];
 #[derive(Debug)]
 pub(crate) struct SidebarPdf {
     directory: Arc<tempfile::TempDir>,
+    frames: Arc<OnceLock<crate::tui::FrameRequester>>,
     pages: usize,
     page: usize,
     image: Option<PathBuf>,
@@ -153,6 +154,7 @@ fn page_path(directory: &Path, page: usize) -> PathBuf {
 // requests, and foreground pages take priority over neighboring-page prefetch.
 fn worker(
     directory: Arc<tempfile::TempDir>,
+    frames: Arc<OnceLock<crate::tui::FrameRequester>>,
     pages: usize,
     requests: mpsc::Receiver<usize>,
     results: mpsc::Sender<(usize, PageResult)>,
@@ -182,6 +184,11 @@ fn worker(
                 render_page(directory.path(), candidate).map_err(|error| format!("{error:#}"));
             if results.send((candidate, result)).is_err() {
                 break 'requests;
+            }
+            if candidate == page
+                && let Some(frames) = frames.get()
+            {
+                frames.schedule_frame();
             }
         }
     }
@@ -229,13 +236,17 @@ impl SidebarPdf {
     ) -> Self {
         let (requests, incoming) = mpsc::channel();
         let (outgoing, results) = mpsc::channel();
+        // Workers wake the TUI on completion. The first paint drains any earlier results.
+        let frames = Arc::new(OnceLock::new());
         if pdf {
             let background = Arc::clone(&directory);
-            std::thread::spawn(move || worker(background, pages, incoming, outgoing));
+            let frames = Arc::clone(&frames);
+            std::thread::spawn(move || worker(background, frames, pages, incoming, outgoing));
         }
         let (view_requests, view_incoming) = mpsc::channel::<ViewRequest>();
         let (view_outgoing, view_results) = mpsc::channel();
         let background = Arc::clone(&directory);
+        let redraw = Arc::clone(&frames);
         let still = (!pdf).then(|| image.clone());
         std::thread::spawn(move || {
             while let Ok(mut request) = view_incoming.recv() {
@@ -254,10 +265,14 @@ impl SidebarPdf {
                 if view_outgoing.send((request, result)).is_err() {
                     break;
                 }
+                if let Some(frames) = redraw.get() {
+                    frames.schedule_frame();
+                }
             }
         });
         Self {
             directory,
+            frames,
             pages,
             page: 1,
             image: Some(image),
@@ -440,28 +455,21 @@ impl SidebarPdf {
         if area.is_empty() {
             return;
         }
+        self.frames.get_or_init(|| frames.clone());
         loop {
             match self.results.try_recv() {
-                Ok((page, result)) if page == self.page => match result {
-                    Ok(path) => {
-                        self.image = Some(path);
-                        self.error = None;
-                    }
-                    Err(error) => self.error = Some(error),
-                },
-                Ok(_) => {}
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    if self.image.is_none() {
-                        self.error =
-                            Some("PDF renderer stopped. Reopen this file to retry.".into());
-                    }
+                Ok((page, _)) if page != self.page => continue,
+                Ok((_, Ok(path))) => {
+                    self.image = Some(path);
+                    self.error = None;
+                }
+                Ok((_, Err(error))) => self.error = Some(error),
+                Err(mpsc::TryRecvError::Disconnected) if self.image.is_none() => {
+                    self.error = Some("PDF renderer stopped. Reopen this file to retry.".into());
                     break;
                 }
+                Err(_) => break,
             }
-        }
-        if self.image.is_none() && self.error.is_none() {
-            frames.schedule_frame_in(Duration::from_millis(16));
         }
         Line::from(if self.label == "PDF" {
             format!("PDF · page {} / {} · {}%", self.page, self.pages, self.zoom)
@@ -506,14 +514,9 @@ impl SidebarPdf {
                 self.shown_view = Some(meta.clone());
                 self.wanted_view = None;
                 self.view_error = false;
-            } else if self.image.is_some() {
-                if self.wanted_view != Some(request) {
-                    self.view_error = self.view_requests.send(request).is_err();
-                    self.wanted_view = Some(request);
-                }
-                if !self.view_error {
-                    frames.schedule_frame_in(Duration::from_millis(16));
-                }
+            } else if self.image.is_some() && self.wanted_view != Some(request) {
+                self.view_error = self.view_requests.send(request).is_err();
+                self.wanted_view = Some(request);
             }
         }
         let message = if let Some(error) = self.error.as_deref() {
