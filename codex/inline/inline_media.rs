@@ -279,61 +279,84 @@ pub(crate) fn append_image_lines(
 fn scan(buffer: &mut Buffer) -> Vec<Placement> {
     let area = buffer.area;
     let mut result: Vec<Placement> = Vec::new();
-    for y in area.top()..area.bottom() {
-        let text: String = (area.left()..area.right())
-            .map(|x| buffer[(x, y)].symbol())
-            .collect();
-        let Some(start) = text.find('\u{e000}') else {
-            continue;
-        };
-        let Some(end) = text[start..].find('\u{e001}').map(|end| start + end) else {
-            continue;
-        };
-        let parts: Vec<_> = text[start + '\u{e000}'.len_utf8()..end]
-            .split(':')
-            .collect();
-        if parts.len() != 3
-            || parts[0].len() != 16
-            || !parts[0].bytes().all(|c| c.is_ascii_hexdigit())
+    if area.is_empty() {
+        return result;
+    }
+    // Ratatui already reserves continuation cells for wide glyphs. Measuring
+    // concatenated symbols counts those cells twice, shifting the next pane.
+    let mut marker = String::new();
+    for (offset, row) in buffer
+        .content
+        .chunks_exact_mut(usize::from(area.width))
+        .enumerate()
+    {
+        let y = area.y + offset as u16;
+        let mut cursor = 0;
+        while let Some(delta) = row[cursor..]
+            .iter()
+            .position(|cell| cell.symbol() == "\u{e000}")
         {
-            continue;
-        }
-        let (Ok(top), Ok(cols)) = (parts[1].parse::<u16>(), parts[2].parse::<u16>()) else {
-            continue;
-        };
-        if top >= 30 || cols == 0 || cols > 240 {
-            continue;
-        }
-        let x = area.left() + unicode_width::UnicodeWidthStr::width(&text[..start]) as u16;
-        if x >= area.right() {
-            continue;
-        }
-        let marker_cols =
-            unicode_width::UnicodeWidthStr::width(&text[start..end + '\u{e001}'.len_utf8()]) as u16;
-        for col in x..(x + marker_cols).max(x + cols).min(area.right()) {
-            // SIXEL is opaque. Text-selection attributes on its placeholder
-            // cells have no visible meaning and must not erase its pixels.
-            buffer[(col, y)].reset();
-        }
-        let width = cols.min(area.right() - x);
-        if let Some(previous) = result.last_mut().filter(|previous| {
-            previous.key == parts[0]
-                && previous.area.x == x
-                && previous.area.bottom() == y
-                && previous.area.width == width
-                && matches!(
-                    previous.source,
-                    Source::Cells { left: 0, top: first } if first + previous.area.height == top
-                )
-        }) {
-            previous.area.height += 1;
-        } else {
-            result.push(Placement {
-                key: parts[0].to_string(),
-                area: Rect::new(x, y, width, 1),
-                source: Source::Cells { left: 0, top },
-                kind: PlacementKind::Transcript,
-            });
+            let start = cursor + delta;
+            cursor = start + 1;
+            // Only inspect the bounded ASCII payload emitted by media_markers.
+            let Some(len) = row[cursor..]
+                .iter()
+                .take(24)
+                .position(|cell| cell.symbol() == "\u{e001}")
+            else {
+                continue;
+            };
+            if !(21..=23).contains(&len) {
+                continue;
+            }
+            marker.clear();
+            for cell in &row[cursor..cursor + len] {
+                let symbol = cell.symbol();
+                if symbol.len() != 1 || !symbol.is_ascii() {
+                    break;
+                }
+                marker.push_str(symbol);
+            }
+            if marker.len() != len || marker.as_bytes()[16] != b':' || marker.as_bytes()[19] != b':'
+            {
+                continue;
+            }
+            let key = &marker[..16];
+            let (Ok(top), Ok(cols)) = (marker[17..19].parse::<u16>(), marker[20..].parse::<u16>())
+            else {
+                continue;
+            };
+            if !key.bytes().all(|c| c.is_ascii_hexdigit())
+                || top >= 30
+                || !(1..=240).contains(&cols)
+            {
+                continue;
+            }
+            let x = area.x + start as u16;
+            let width = cols.min(area.right() - x);
+            cursor = start + (len + 2).max(usize::from(width));
+            for cell in &mut row[start..cursor] {
+                cell.reset();
+            }
+            if let Some(previous) = result.iter_mut().rev().find(|previous| {
+                previous.area.x == x
+                    && previous.area.bottom() == y
+                    && previous.area.width == width
+                    && previous.key == key
+                    && matches!(
+                        previous.source,
+                        Source::Cells { left: 0, top: first } if first + previous.area.height == top
+                    )
+            }) {
+                previous.area.height += 1;
+            } else {
+                result.push(Placement {
+                    key: key.to_owned(),
+                    area: Rect::new(x, y, width, 1),
+                    source: Source::Cells { left: 0, top },
+                    kind: PlacementKind::Transcript,
+                });
+            }
         }
     }
     result
@@ -342,6 +365,45 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
 #[cfg(test)]
 mod viewport_tests {
     use super::*;
+
+    #[test]
+    fn wide_text_in_the_left_pane_does_not_split_a_right_pane_formula() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 172, 2));
+        let media = Media {
+            key: "22c0c87112b62c14".into(),
+            cols: 47,
+            rows: 2,
+            cell: [22, 48],
+        };
+        buffer.set_string(0, 0, "직접비교한결과는아닙니다", ratatui::style::Style::default());
+        for (y, line) in media_markers(&media).lines().enumerate() {
+            buffer.set_string(100, y as u16, line, ratatui::style::Style::default());
+            buffer[(147, y as u16)].set_symbol("|");
+        }
+        let placements = scan(&mut buffer);
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].area, Rect::new(100, 0, 47, 2));
+        for y in 0..2 {
+            assert!((100..147).all(|x| buffer[(x, y)].symbol() == " "));
+            assert_eq!(buffer[(147, y)].symbol(), "|");
+        }
+    }
+
+    #[test]
+    fn both_panes_merge_visible_rows_even_with_an_offset_and_clipped_edge() {
+        let mut buffer = Buffer::empty(Rect::new(5, 7, 70, 2));
+        for y in 7..9 {
+            for x in [5, 45] {
+                let line = format!("\u{e000}0123456789abcdef:0{}:32\u{e001}", y - 4);
+                buffer.set_string(x, y, line, ratatui::style::Style::default());
+            }
+        }
+        let placements = scan(&mut buffer);
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0].area, Rect::new(5, 7, 32, 2));
+        assert_eq!(placements[1].area, Rect::new(45, 7, 30, 2));
+        assert_eq!(placements[1].source, Source::Cells { left: 0, top: 3 });
+    }
 
     #[test]
     fn popup_crops_only_the_covered_cells_and_keeps_the_original_source_offsets() {
