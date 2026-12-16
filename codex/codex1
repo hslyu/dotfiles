@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-launcher_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-research_home="${CODEX_RESEARCH_HOME:-${CODEX1_HOME:-$HOME/.codex1}}"
-mkdir -p "$research_home"
-exec env CODEX_HOME="$research_home" "$launcher_dir/codex" "$@"

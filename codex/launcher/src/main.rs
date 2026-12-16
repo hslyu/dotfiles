@@ -198,13 +198,7 @@ impl Launcher {
 
     // Paint the real composer while checking usage. Only the launcher can change
     // this private alias, once, before the TUI opens an account-bound session.
-    async fn start(
-        &self,
-        mut cmd: Command,
-        mode: &Mode,
-        preview: &Path,
-        prefer: bool,
-    ) -> Result<()> {
+    async fn start(&self, mut cmd: Command, mode: &Mode, preview: &Path) -> Result<()> {
         let tmp = tempfile::Builder::new()
             .prefix("start-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -238,8 +232,7 @@ impl Launcher {
         };
         tokio::pin!(wait);
         let select = async {
-            let (client, choice) =
-                tokio::join!(listener.accept(), self.best(prefer.then_some(preview)));
+            let (client, choice) = tokio::join!(listener.accept(), self.best_account());
             let (mut stream, _) = client?;
             let result = choice.and_then(|(dir, label)| {
                 if dir != preview {
@@ -247,7 +240,6 @@ impl Launcher {
                     symlink(std::path::absolute(&dir)?, &next)?;
                     fs::rename(next, &home)?;
                 }
-                let _ = self.remember(&dir);
                 Ok((label, mode.defaults(&self.dir, &dir)))
             });
             let data = match result {
@@ -270,7 +262,14 @@ impl Launcher {
     }
 
     async fn run(&self) -> Result<()> {
-        let mut raw: Vec<_> = env::args_os().skip(1).collect();
+        let mut argv = env::args_os();
+        let program = argv.next().unwrap_or_default();
+        let shortcut = Path::new(&program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("codex-"))
+            .filter(|s| *s != "launcher");
+        let mut raw: Vec<_> = argv.collect();
         let shared = self.root.join(".shared-history").is_file();
         if raw.first().is_some_and(|s| s == "chats")
             && (raw.len() == 1 || (raw.len() == 2 && raw[1] == "--last"))
@@ -278,19 +277,26 @@ impl Launcher {
             raw[0] = "resume".into();
         }
         let args: Vec<_> = raw.iter().map(|s| s.to_str().unwrap_or_default()).collect();
+        ensure!(
+            shortcut.is_none()
+                || !args
+                    .first()
+                    .is_some_and(|s| *s == "--account" || s.starts_with("--account=")),
+            "Use codex --account to choose a different login."
+        );
         let (mut name, args) = match args.as_slice() {
             ["accounts", rest @ ..] => return self.accounts(rest).await,
             ["chats", rest @ ..] => return self.chats(rest, shared).await,
             ["--account", account, rest @ ..] => (Some(*account), rest),
             ["--account"] => bail!("Usage: codex --account EMAIL[:PLAN] [COMMAND]"),
             [first, rest @ ..] if first.starts_with("--account=") => (Some(&first[10..]), rest),
-            args => (None, args),
+            args => (shortcut, args),
         };
         let mode = Mode::parse(args);
         let inherited = env_path("CODEX_HOME");
         if name.is_none() && shared && mode.interactive && inherited.is_none() {
             if terminal()
-                && let Some((preview, prefer)) = self.preview()
+                && let Some(preview) = self.preview()
             {
                 let mut cmd = self.command(true, true).await?;
                 if Path::new(cmd.get_program())
@@ -298,7 +304,7 @@ impl Launcher {
                     .is_file()
                 {
                     cmd.args(&raw);
-                    return self.start(cmd, &mode, &preview, prefer).await;
+                    return self.start(cmd, &mode, &preview).await;
                 }
             }
             name = Some("auto");
@@ -314,15 +320,12 @@ impl Launcher {
         let account = std::path::absolute(account)?;
         let history = shared
             && mode.history
-            && (name == Some("auto") || account == self.root || self.managed(&account)?.is_some());
+            && (name.is_some() || account == self.root || self.is_managed(&account)?);
         let mut cmd = self
             .command(history, mode.interactive && terminal())
             .await?;
         if name.is_some() {
             set_home(&mut cmd, &account);
-            if history && mode.interactive {
-                let _ = self.remember(&account);
-            }
         }
         if history {
             let root = self.root.canonicalize()?;

@@ -1,0 +1,251 @@
+use super::*;
+
+fn fixture(home: &Path) -> Result<Launcher> {
+    use std::os::unix::fs::PermissionsExt;
+    let launcher = Launcher {
+        home: home.into(),
+        root: home.join(".codex"),
+        cache: home.join("cache"),
+        native: home.join("fixture"),
+        dir: home.join(".local/share/codex-inline"),
+        ..Launcher::new()?
+    };
+    fs::write(
+        &launcher.native,
+        r#"#!/bin/sh
+cd "$CODEX_HOME" || exit 1
+test ! -e offline || exit 1
+plan=sci
+used=100
+if test -f plan; then read -r plan < plan; fi
+if test -f used; then read -r used < used; fi
+echo start >> calls
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+id=1
+while read -r request; do
+    id=$((id + 1))
+    case "$request" in
+        *account/read*)
+            echo account >> calls
+            echo '{"id":'$id',"result":{"account":{"type":"chatgpt","email":"'$plan'@example.org","planType":"'$plan'"}}}' ;;
+        *account/rateLimits/read*)
+            echo usage >> calls
+            echo '{"id":'$id',"result":{"ordinaryUsageAllowed":true,"rateLimits":{"planType":"'$plan'","primary":{"usedPercent":'$used'}}}}' ;;
+    esac
+done
+"#,
+    )?;
+    fs::set_permissions(&launcher.native, fs::Permissions::from_mode(0o700))?;
+    Ok(launcher)
+}
+
+#[tokio::test]
+async fn startup_compares_all_live_limits_on_every_launch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let launcher = fixture(tmp.path())?;
+    let first = launcher.root.join("accounts/alpha");
+    let last = launcher.root.join("accounts/beta");
+    for dir in [&first, &last] {
+        mkdir(dir)?;
+        fs::write(dir.join("auth.json"), "fixture")?;
+    }
+    assert_eq!(launcher.preview(), Some(first.clone()));
+    fs::write(first.join("used"), "75\n")?;
+    fs::write(last.join("used"), "4\n")?;
+    assert_eq!(launcher.best_account().await?.0, last);
+    assert_eq!(launcher.best_account().await?.0, last);
+    fs::write(last.join("offline"), "")?;
+    assert_eq!(launcher.best_account().await?.0, first);
+    fs::remove_file(last.join("offline"))?;
+    // The previous winner still has capacity. Another login now has more.
+    fs::write(first.join("used"), "2\n")?;
+    assert_eq!(launcher.best_account().await?.0, first);
+    fs::write(last.join("used"), "2\n")?;
+    assert_eq!(launcher.best_account().await?.0, first);
+    fs::write(first.join("used"), "100\n")?;
+    assert_eq!(launcher.best_account().await?.0, last);
+    fs::write(last.join("used"), "100\n")?;
+    assert!(launcher.best_account().await.is_err());
+    // Ties with the primary login favor it, regardless of completion order.
+    fs::write(launcher.root.join("used"), "35\n")?;
+    fs::write(last.join("used"), "35\n")?;
+    assert_eq!(launcher.best_account().await?.0, launcher.root);
+    fs::write(first.join(".env"), "")?;
+    assert!(launcher.preview().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_change_refreshes_the_label_without_a_second_server() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let launcher = fixture(tmp.path())?;
+    mkdir(&launcher.root)?;
+    fs::write(launcher.root.join("auth.json"), "fixture")?;
+    fs::write(launcher.root.join("used"), "3\n")?;
+    for plan in ["sci", "edu", "edu"] {
+        fs::write(launcher.root.join("plan"), format!("{plan}\n"))?;
+        assert_eq!(
+            launcher.best_account().await?.1,
+            format!("{plan}@example.org")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(launcher.root.join("calls"))?,
+        "start\naccount\nusage\nstart\nusage\naccount\nstart\nusage\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn credits_alone_never_qualify_for_automatic_selection() {
+    for allowed in [json!(true), json!(false), Value::Null] {
+        for used in [100, 0] {
+            let report = json!({"ordinaryUsageAllowed":allowed,"rateLimits":{
+                "credits":{"hasCredits":true,"unlimited":true},
+                "primary":{"usedPercent":used}
+            }});
+            let mut login = Login::default();
+            login.usage(&report, Query::Auto);
+            assert_eq!(login.remaining > 0., allowed == true && used == 0);
+            assert!(login.status.is_empty());
+        }
+    }
+}
+
+#[test]
+fn select_by_email_then_plan_then_local_name() {
+    let mut logins =
+        [("snu", "sci"), ("personal", "free"), ("lab", "sci")].map(|(name, plan)| Login {
+            name: name.into(),
+            plan: plan.into(),
+            email: "a@example.org".into(),
+            ..Login::default()
+        });
+    label(&mut logins[..1]);
+    assert_eq!(logins[0].label, "a@example.org");
+    label(&mut logins);
+    assert_eq!(logins[1].label, "a@example.org:free");
+    assert_eq!(logins[2].label, "a@example.org:sci:lab");
+}
+
+#[test]
+fn spending_cap_does_not_block_confirmed_included_usage() {
+    let mut login = Login::default();
+    let mut report = json!({"ordinaryUsageAllowed":true, "rateLimits":{"primary":{"usedPercent":0}}, "rateLimitsByLimitId":{"codex":{
+        "limitId":"codex", "planType":"edu", "spendControlReached":true,
+        "primary":{"usedPercent":1}, "secondary":{"usedPercent":49}
+    }}});
+    login.usage(&report, Query::Auto);
+    assert_eq!(login.remaining, 51.);
+    login.usage(&report, Query::List);
+    assert_eq!(login.remaining, 51.);
+    assert!(login.status.contains("included usage available"));
+    for allowed in [json!(false), Value::Null] {
+        report["ordinaryUsageAllowed"] = allowed;
+        login.usage(&report, Query::List);
+        assert_eq!(login.remaining, 0.);
+        assert!(!login.status.contains("included usage available"));
+    }
+}
+
+#[test]
+fn usage_needs_server_confirmation_and_all_windows() {
+    let mut login = Login::default();
+    let mut report = json!({"ordinaryUsageAllowed":true, "rateLimits":{
+        "limitId":"codex", "primary":{"usedPercent":10}, "secondary":{"usedPercent":85}
+    }});
+    login.usage(&report, Query::List);
+    assert_eq!(login.remaining, 15.);
+    for change in [
+        json!({"secondary":{}}),
+        json!({"primary":{"usedPercent":100}}),
+        json!({"rateLimitReachedType":"weekly"}),
+        json!({"limitId":"other"}),
+    ] {
+        let mut modified = report.clone();
+        modified["rateLimits"]
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        login.usage(&modified, Query::Auto);
+        assert_eq!(login.remaining, 0.);
+    }
+    report["ordinaryUsageAllowed"] = Value::Null;
+    login.usage(&report, Query::List);
+    assert_eq!(login.remaining, 0.);
+}
+
+#[test]
+fn managed_names_are_single_path_components() -> Result<()> {
+    for name in [
+        "",
+        "../other",
+        "/home",
+        ".login-a",
+        "A",
+        "name with spaces",
+        "auto",
+        "update",
+        "native",
+        "backups",
+        "last.json",
+    ] {
+        assert!(!valid(name));
+    }
+    let login = Login {
+        plan: "sci".into(),
+        email: "isa.kim@example.org".into(),
+        ..Login::default()
+    };
+    let tmp = tempfile::tempdir()?;
+    let launcher = fixture(tmp.path())?;
+    assert_eq!(launcher.new_name(&login), "isa.kim");
+    mkdir(&launcher.root.join("accounts/isa.kim"))?;
+    assert_eq!(launcher.new_name(&login), "isa.kim-sci");
+    symlink("missing", tmp.path().join(".codex-isa.kim-sci"))?;
+    assert_eq!(launcher.new_name(&login), "isa.kim-sci-2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn shortcuts_share_one_launcher_and_pin_the_selected_home() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let launcher = fixture(home)?;
+    mkdir(&launcher.dir)?;
+    mkdir(&home.join(".local/bin"))?;
+    fs::write(launcher.dir.join("launcher"), "fixture")?;
+    save(
+        &launcher.root.join("accounts/.default"),
+        &json!("isa.kim-edu"),
+    )?;
+    mkdir(&launcher.root.join("accounts/isa.kim-sci"))?;
+    assert_eq!(launcher.homes()?.len(), 2);
+    for _ in 0..2 {
+        launcher.accounts(&["link"]).await?;
+        for (name, dir) in launcher.homes()? {
+            assert_eq!(launcher.select(&name, &[]).await?, dir);
+            assert_eq!(
+                home.join(format!(".codex-{name}")).canonicalize()?,
+                dir.canonicalize()?
+            );
+            assert_eq!(
+                launcher.shortcut(&name).canonicalize()?,
+                launcher.dir.join("launcher").canonicalize()?
+            );
+        }
+    }
+    assert_eq!(launcher.select("default", &[]).await?, launcher.root);
+    fs::write(launcher.shortcut("occupied"), "user file")?;
+    assert!(launcher.link_account("occupied", &launcher.root).is_err());
+    assert!(!home.join(".codex-occupied").is_symlink());
+    assert!(launcher.select("occupied", &["login"]).await.is_err());
+    assert!(!launcher.root.join("accounts/occupied").exists());
+    assert_eq!(
+        fs::read_to_string(launcher.shortcut("occupied"))?,
+        "user file"
+    );
+    Ok(())
+}

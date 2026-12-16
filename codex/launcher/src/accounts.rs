@@ -1,38 +1,39 @@
-use crate::{
-    Launcher, env_path, read_json,
-    server::{Server, display_time},
-    terminal,
-};
+mod probe;
+#[cfg(test)]
+mod tests;
+
+use crate::{Launcher, read_json, terminal};
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
+        fs::{DirBuilderExt, symlink},
         process::ExitStatusExt,
     },
     path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
 };
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    time::timeout,
-};
+use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "Usage: codex accounts [add | import]\n       codex --account EMAIL[:PLAN] [COMMAND]\n       codex --account NAME login --device-auth";
+const USAGE: &str = "Usage: codex accounts [add | import | link]\n       codex-NAME [COMMAND]\n       codex --account EMAIL[:PLAN] [COMMAND]\n       codex --account NAME login --device-auth";
 const RESERVED: &[&str] = &[
-    "auto", "default", "codex1", "codex2", "snu", "research", "personal",
+    "auto",
+    "default",
+    "native",
+    "update",
+    "launcher",
+    "backups",
+    "last.json",
 ];
 
 fn valid(name: &str) -> bool {
-    (1..=32).contains(&name.len())
+    (1..=96).contains(&name.len())
+        && !RESERVED.contains(&name)
         && name.as_bytes()[0].is_ascii_alphanumeric()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+')
+        })
 }
 
 fn mkdir(path: &Path) -> Result<()> {
@@ -55,40 +56,9 @@ fn save(path: &Path, value: &Value) -> Result<()> {
 #[derive(Clone, Copy, PartialEq)]
 enum Query {
     Email,
-    Usage,
+    List,
     Auto,
     Identity,
-}
-
-// Detect replaced logins and changed provider settings without opening credentials.
-fn label_key(home: &Path) -> Option<Value> {
-    let stamp = |file: &str| {
-        let m = home.join(file).metadata().ok()?;
-        Some(json!([
-            m.dev(),
-            m.ino(),
-            m.ctime(),
-            m.ctime_nsec(),
-            m.len()
-        ]))
-    };
-    Some(json!([stamp("auth.json")?, stamp("config.toml")]))
-}
-
-async fn live_usage(server: &mut Server) -> Result<Value> {
-    server
-        .request(
-            "account/rateLimits/read",
-            json!({"excludeResetCreditDetails":true}),
-        )
-        .await
-}
-
-fn codex_limits(report: &Value) -> &Value {
-    report["rateLimitsByLimitId"]
-        .get("codex")
-        .filter(|v| !v.is_null())
-        .unwrap_or(&report["rateLimits"])
 }
 
 #[derive(Default)]
@@ -98,7 +68,6 @@ struct Login {
     email: String,
     plan: String,
     label: String,
-    workspace: String,
     key: Option<(String, String)>,
     status: String,
     remaining: f64,
@@ -130,327 +99,119 @@ fn label(logins: &mut [Login]) {
     }
 }
 
-fn window(w: &Value, left: f64) -> String {
-    let duration = match w["windowDurationMins"].as_u64().unwrap_or_default() {
-        0 => "window".into(),
-        m if m % 1440 == 0 => format!("{}d", m / 1440),
-        m if m % 60 == 0 => format!("{}h", m / 60),
-        m => format!("{m}m"),
-    };
-    let reset = w["resetsAt"]
-        .as_i64()
-        .filter(|n| *n != 0)
-        .map(|n| format!(" (reset {})", display_time(n)))
-        .unwrap_or_default();
-    format!("{duration} {left}% left{reset}")
-}
-
-impl Login {
-    fn cached_label(path: &Path, key: &Value) -> Option<Self> {
-        let age = path.metadata().ok()?.modified().ok()?.elapsed().ok()?;
-        if age >= Duration::from_secs(24 * 3600) {
-            return None;
-        }
-        let cached = read_json(path);
-        if cached.get("key")? != key {
-            return None;
-        }
-        let email = cached["email"].as_str()?;
-        let plan = cached["plan"].as_str()?;
-        if email.is_empty() || email.chars().chain(plan.chars()).any(char::is_control) {
-            return None;
-        }
-        Some(Self {
-            email: email.into(),
-            plan: plan.into(),
-            ..Self::default()
-        })
-    }
-
-    fn save_label(&self, path: &Path, key: &Value) -> Result<()> {
-        save(
-            path,
-            &json!({"key":key, "email":self.email, "plan":self.plan}),
-        )
-    }
-
-    fn usage(&mut self, report: &Value) {
-        let limits = codex_limits(report);
-        let plan = limits["planType"].as_str().unwrap_or(&self.plan);
-        let allowed = report["ordinaryUsageAllowed"].as_bool();
-        let capped = limits["spendControlReached"] == true;
-        let reason = &limits["rateLimitReachedType"];
-        let limited = !reason.is_null() && reason != "" && reason != false;
-        let mut details = Vec::new();
-        let mut remaining = 100.0_f64;
-        for w in [&limits["primary"], &limits["secondary"]] {
-            if w.is_null() {
-                continue;
-            }
-            let Some(used) = w["usedPercent"].as_f64().filter(|n| *n >= 0.) else {
-                details.clear();
-                break;
-            };
-            let left = (100. - used).max(0.);
-            remaining = remaining.min(left);
-            details.push(window(w, left));
-        }
-        // Require explicit eligibility and a usable report for every window.
-        self.remaining = 0.;
-        if details.is_empty() {
-            details.push("usage unavailable".into());
-        } else if allowed == Some(true)
-            && !limited
-            && !capped
-            && matches!(limits["limitId"].as_str(), None | Some("" | "codex"))
-        {
-            self.remaining = remaining;
-        }
-        if capped {
-            details.push("workspace spending limit reached".into());
-        }
-        if limited || allowed == Some(false) {
-            details.push("usage limited".into());
-        }
-        self.status = format!("signed in ({plan})\t{}", details.join(", "));
-    }
-
-    fn suggested_name(&self, parent: &Path) -> String {
-        let slug = |s: &str| {
-            s.to_ascii_lowercase()
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("-")
-        };
-        let workspace = slug(&self.workspace);
-        let workspace = workspace.strip_suffix("-chatgpt-edu").unwrap_or(&workspace);
-        let plan = slug(&self.plan);
-        let name = if self.plan == "sci" {
-            "research"
-        } else if !workspace.is_empty() {
-            workspace
-        } else if !plan.is_empty() {
-            &plan
-        } else {
-            "personal"
-        };
-        let taken = |s: &str| RESERVED.contains(&s) || parent.join(s).symlink_metadata().is_ok();
-        let base = &name[..name.len().min(32)];
-        if !taken(base) {
-            return base.into();
-        }
-        let domain = slug(
-            self.email
-                .split_once('@')
-                .and_then(|(_, s)| s.split('.').next())
-                .unwrap_or(""),
-        );
-        let alt = if domain.is_empty() {
-            base.to_owned()
-        } else {
-            format!("{base:.20}-{domain:.11}")
-        };
-        if !taken(&alt) {
-            return alt;
-        }
-        for i in 2.. {
-            let suffix = format!("-{i}");
-            let name = format!("{}{}", &alt[..alt.len().min(32 - suffix.len())], suffix);
-            if !taken(&name) {
-                return name;
-            }
-        }
-        unreachable!()
-    }
-}
-
 impl Launcher {
-    fn fixed(&self) -> [(&'static str, PathBuf); 3] {
-        [
-            ("snu", self.root.clone()),
-            (
-                "research",
-                env_path("CODEX_RESEARCH_HOME")
-                    .or_else(|| env_path("CODEX1_HOME"))
-                    .unwrap_or_else(|| self.home.join(".codex1")),
-            ),
-            (
-                "personal",
-                env_path("CODEX2_HOME")
-                    .or_else(|| env_path("CODEX_PERSONAL_HOME"))
-                    .unwrap_or_else(|| self.home.join(".codex-personal")),
-            ),
-        ]
+    fn default_name(&self) -> String {
+        read_json(&self.root.join("accounts/.default"))
+            .as_str()
+            .filter(|s| valid(s))
+            .unwrap_or("default")
+            .to_owned()
+    }
+
+    fn shortcut(&self, name: &str) -> PathBuf {
+        self.dir.join("../../bin").join(format!("codex-{name}"))
+    }
+
+    fn link_account(&self, name: &str, dir: &Path) -> Result<()> {
+        ensure!(valid(name), "Invalid account name: {name}");
+        let links = [
+            (self.shortcut(name), self.dir.join("launcher")),
+            (self.home.join(format!(".codex-{name}")), dir.to_owned()),
+        ];
+        for (path, target) in &links {
+            ensure!(
+                path.symlink_metadata().is_err() || fs::read_link(path).is_ok_and(|v| v == *target),
+                "Refusing to overwrite {}",
+                path.display()
+            );
+        }
+        for (path, target) in links {
+            if !path.is_symlink() {
+                symlink(target, &path)
+                    .with_context(|| format!("Cannot create {}", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn new_name(&self, login: &Login) -> String {
+        let default = self.default_name();
+        let accounts = self.root.join("accounts");
+        let clean = |s: &str| {
+            s.to_ascii_lowercase().replace(
+                |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '+' | '-'),
+                "-",
+            )
+        };
+        let email = clean(login.email.split('@').next().unwrap_or_default());
+        let user = email.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let user = if user.is_empty() { "account" } else { user };
+        let plan = clean(&login.plan);
+        let base = format!("{user:.64}");
+        let alt = format!("{base}-{plan:.20}");
+        [base, alt.clone()]
+            .into_iter()
+            .chain((2..).map(|i| format!("{alt}-{i}")))
+            .find(|name| {
+                valid(name)
+                    && *name != default
+                    && accounts.join(name).symlink_metadata().is_err()
+                    && self
+                        .home
+                        .join(format!(".codex-{name}"))
+                        .symlink_metadata()
+                        .is_err()
+                    && self.shortcut(name).symlink_metadata().is_err()
+            })
+            .unwrap()
     }
 
     pub fn homes(&self) -> Result<Vec<(String, PathBuf)>> {
-        let mut homes: Vec<_> = self
-            .fixed()
-            .into_iter()
-            .map(|(name, dir)| (name.to_owned(), dir))
-            .collect();
+        let mut homes = vec![(self.default_name(), self.root.clone())];
         let parent = self.root.join("accounts");
         if parent.is_dir() {
-            let mut extra = Vec::new();
             for entry in fs::read_dir(parent)? {
                 let entry = entry?;
                 let Ok(name) = entry.file_name().into_string() else {
                     continue;
                 };
-                if valid(&name)
-                    && name != "auto"
-                    && !homes.iter().any(|(n, _)| n == &name)
-                    && entry.file_type()?.is_dir()
-                {
-                    extra.push((name, entry.path()));
+                if valid(&name) && entry.file_type()?.is_dir() {
+                    ensure!(name != homes[0].0, "Duplicate account name: {name}");
+                    homes.push((name, entry.path()));
                 }
             }
-            extra.sort();
-            homes.extend(extra);
+            homes[1..].sort();
         }
-        let mut seen = HashSet::new();
-        homes.retain(|(_, dir)| dir.is_dir() && dir.canonicalize().is_ok_and(|p| seen.insert(p)));
+        homes.retain(|(_, dir)| dir.is_dir());
         Ok(homes)
     }
 
-    async fn read(&self, dir: &Path, query: Query) -> Result<Login> {
-        self.rpc(dir, query == Query::Identity, async |server| {
-            let data = server
-                .request("account/read", json!({"refreshToken":false}))
-                .await?;
-            let account = &data["account"];
-            let mut login = Login::default();
-            match account["type"].as_str() {
-                None => login.status = "signed out".into(),
-                Some("chatgpt") => {
-                    login.email = account["email"].as_str().unwrap_or_default().to_lowercase();
-                    login.plan = account["planType"].as_str().unwrap_or("ChatGPT").into();
-                    match query {
-                        Query::Email => {}
-                        Query::Identity => {
-                            login.workspace =
-                                account["workspaceName"].as_str().unwrap_or_default().into();
-                            let key = data["userId"]
-                                .as_str()
-                                .zip(data["workspaceRouting"]["chatgptAccountId"].as_str())
-                                .filter(|(u, w)| !u.is_empty() && !w.is_empty())
-                                .context("로그인한 사용자와 워크스페이스를 확인할 수 없습니다.")?;
-                            login.key = Some((key.0.into(), key.1.into()));
-                        }
-                        Query::Usage | Query::Auto => {
-                            login.usage(&live_usage(server).await.unwrap_or_default());
-                        }
-                    }
-                }
-                Some(kind) => login.status = format!("signed in ({kind})"),
-            }
-            Ok(login)
-        })
-        .await
-    }
-
-    async fn lookup(&self, name: &str, dir: &Path, query: Query) -> Result<Login> {
-        if !matches!(query, Query::Auto | Query::Usage) {
-            return self.read(dir, query).await;
-        }
-        let path = self.cache.join("account-labels").join(name);
-        let key = label_key(dir);
-        if query == Query::Auto
-            && let Some(mut login) = key.as_ref().and_then(|k| Login::cached_label(&path, k))
-        {
-            // Only the display label is reusable. Revalidate every usage window on each launch.
-            let report = self.rpc(dir, false, live_usage).await.unwrap_or_default();
-            let plan = codex_limits(&report)["planType"].as_str();
-            if label_key(dir) == key && plan.is_none_or(|p| p == login.plan) {
-                login.usage(&report);
-                return Ok(login);
-            }
-        }
-        let login = self.read(dir, query).await?;
-        if let Some(key) = key
-            && !login.email.is_empty()
-            && label_key(dir).as_ref() == Some(&key)
-        {
-            let _ = login.save_label(&path, &key);
-        } else {
-            let _ = fs::remove_file(path);
-        }
-        Ok(login)
-    }
-
-    async fn logins(&self, query: Query, first: Option<&Path>) -> Result<Vec<Login>> {
-        let mut homes = self.homes()?;
-        let mut logins = Vec::new();
-        if let Some(index) = homes
-            .iter()
-            .position(|(_, dir)| Some(dir.as_path()) == first)
-        {
-            let (name, dir) = homes.remove(index);
-            let info = self.lookup(&name, &dir, query).await.unwrap_or_default();
-            logins.push(Login { name, dir, ..info });
-        }
-        // Other logins only need cached labels for disambiguating the email.
-        let chosen = logins.first().is_some_and(|login| login.remaining > 0.);
-        logins.extend(
-            join_all(homes.into_iter().map(|(name, dir)| async move {
-                let info = if chosen {
-                    let path = self.cache.join("account-labels").join(&name);
-                    label_key(&dir)
-                        .and_then(|k| Login::cached_label(&path, &k))
-                        .unwrap_or_default()
-                } else {
-                    self.lookup(&name, &dir, query).await.unwrap_or_default()
-                };
-                Login { name, dir, ..info }
-            }))
-            .await,
-        );
-        label(&mut logins);
-        Ok(logins)
-    }
-
-    fn last_path(&self) -> PathBuf {
-        self.cache.join("account-labels/last.json")
-    }
-
-    pub fn managed(&self, dir: &Path) -> Result<Option<String>> {
+    pub fn is_managed(&self, dir: &Path) -> Result<bool> {
         let Ok(dir) = dir.canonicalize() else {
-            return Ok(None);
+            return Ok(false);
         };
-        Ok(self.homes()?.into_iter().find_map(|(name, home)| {
-            home.canonicalize()
-                .is_ok_and(|path| path == dir)
-                .then_some(name)
-        }))
+        Ok(self
+            .homes()?
+            .into_iter()
+            .any(|(_, home)| home.canonicalize().is_ok_and(|path| path == dir)))
     }
 
-    pub fn remember(&self, dir: &Path) -> Result<()> {
-        let path = self.last_path();
-        if let Some(name) = self.managed(dir)?
-            && read_json(&path) != name
-        {
-            save(&path, &Value::String(name))?;
-        }
-        Ok(())
-    }
-
-    pub fn preview(&self) -> Option<(PathBuf, bool)> {
-        let last = read_json(&self.last_path());
-        let mut homes = self.homes().ok()?;
+    pub fn preview(&self) -> Option<PathBuf> {
+        let homes = self.homes().ok()?;
         // arg0 reads .env before terminal initialization. Never mix login environments.
         if homes.iter().any(|(_, home)| home.join(".env").exists()) {
             return None;
         }
-        homes.retain(|(_, dir)| dir.join("auth.json").is_file());
-        let index = homes.iter().position(|(name, _)| last == *name);
-        let (_, dir) = homes.get(index.unwrap_or_default())?;
-        Some((dir.clone(), index.is_some()))
+        homes
+            .into_iter()
+            .map(|(_, dir)| dir)
+            .find(|dir| dir.join("auth.json").is_file())
     }
 
-    pub async fn best(&self, first: Option<&Path>) -> Result<(PathBuf, String)> {
+    pub async fn best_account(&self) -> Result<(PathBuf, String)> {
+        // join_all preserves homes() order, so ties are stable across launches.
         let mut best: Option<Login> = None;
-        for login in self.logins(Query::Auto, first).await? {
+        for login in self.logins(Query::Auto).await? {
             if login.remaining > best.as_ref().map_or(0., |b| b.remaining) {
                 best = Some(login);
             }
@@ -461,14 +222,14 @@ impl Launcher {
 
     pub async fn select(&self, name: &str, args: &[&str]) -> Result<PathBuf> {
         if name == "auto" {
-            let (dir, label) = self.best(None).await?;
+            let (dir, label) = self.best_account().await?;
             eprintln!("[codex] Account: {label}");
             return Ok(dir);
         }
         if name.contains('@') {
             let key = name.to_lowercase();
             let mut matches: Vec<_> = self
-                .logins(Query::Email, None)
+                .logins(Query::Email)
                 .await?
                 .into_iter()
                 .filter(|a| {
@@ -493,26 +254,12 @@ impl Launcher {
             );
             return Ok(matches.remove(0).dir);
         }
-        ensure!(
-            valid(name),
-            "Usage: codex --account NAME [COMMAND]. Use 1–32 lowercase letters, digits, hyphens or underscores, starting with a letter or digit."
-        );
-        let named = self.root.join("accounts").join(name);
-        let key = if named.exists() {
-            name
-        } else {
-            match name {
-                "default" => "snu",
-                "codex1" => "research",
-                "codex2" => "personal",
-                _ => name,
-            }
-        };
-        let dir = self
-            .fixed()
-            .into_iter()
-            .find(|(n, _)| *n == key)
-            .map_or(named, |(_, p)| p);
+        if name == "default" || name == self.default_name() {
+            return Ok(self.root.clone());
+        }
+        ensure!(valid(name), "Invalid or reserved account name: {name}");
+        let dir = self.root.join("accounts").join(name);
+        ensure!(!dir.is_symlink(), "Account home must be a directory");
         if !dir.exists() {
             ensure!(
                 args.first() == Some(&"login")
@@ -522,6 +269,10 @@ impl Launcher {
                 "Unknown account '{name}'. To register it, run: codex --account {name} login --device-auth"
             );
             mkdir(&dir)?;
+            if let Err(e) = self.link_account(name, &dir) {
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
         }
         ensure!(
             dir.is_dir(),
@@ -548,22 +299,31 @@ impl Launcher {
             status.success(),
             "로그인에 실패했습니다. codex accounts add로 다시 시작하세요."
         );
-        let mut login = self.read(temp.path(), Query::Identity).await?;
+        let mut login = self
+            .rpc(temp.path(), true, async |server| {
+                Login::read(server, Query::Identity).await
+            })
+            .await?;
         ensure!(
             login.key.is_some() && temp.path().join("auth.json").is_file(),
             "ChatGPT 파일 로그인이 필요합니다."
         );
-        let mut saved = self.logins(Query::Identity, None).await?;
+        let mut saved = self.logins(Query::Identity).await?;
         if let Some(dup) = saved.iter().find(|a| a.key == login.key) {
             println!("이미 등록된 계정입니다. {}", dup.label);
             return Ok(true);
         }
-        login.name = login.suggested_name(parent);
-        fs::rename(temp.path(), parent.join(&login.name))?;
+        login.name = self.new_name(&login);
+        let path = parent.join(&login.name);
+        fs::rename(temp.path(), &path)?;
+        self.link_account(&login.name, &path)?;
         saved.push(login);
         label(&mut saved);
-        let id = &saved.last().unwrap().label;
-        println!("등록 완료 · {id}  (codex --account {id} resume)");
+        let account = saved.last().unwrap();
+        println!(
+            "등록 완료 · {}  (codex-{} resume)",
+            account.label, account.name
+        );
         Ok(true)
     }
 
@@ -589,23 +349,25 @@ impl Launcher {
     pub async fn accounts(&self, args: &[&str]) -> Result<()> {
         match args {
             [] => {
-                for login in self.logins(Query::Usage, None).await? {
-                    let mut status = login.status;
-                    if status.is_empty() {
-                        let mut cmd = self.for_account(&login.dir);
-                        cmd.args(["login", "status"])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null());
-                        let signed_in = matches!(timeout(Duration::from_secs(5), cmd.status()).await, Ok(Ok(s)) if s.success());
-                        status = if signed_in {
-                            "signed in\tusage unavailable"
-                        } else {
-                            "status unavailable"
-                        }
-                        .into();
+                for mut login in self.logins(Query::List).await? {
+                    if login.name == "default" && !login.email.is_empty() {
+                        login.name = self.new_name(&login);
+                        save(&self.root.join("accounts/.default"), &json!(login.name))?;
+                        self.link_account(&login.name, &login.dir)?;
                     }
-                    println!("{}\t{status}", login.label);
+                    let command = if login.name == "default" {
+                        "codex".to_owned()
+                    } else {
+                        format!("codex-{}", login.name)
+                    };
+                    println!("{}\t{}\t{command}", login.label, login.status);
+                }
+            }
+            ["link"] => {
+                for (name, dir) in self.homes()? {
+                    if name != "default" {
+                        self.link_account(&name, &dir)?;
+                    }
                 }
             }
             ["add"] => return self.add().await,
@@ -624,157 +386,5 @@ impl Launcher {
             _ => bail!(USAGE),
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn startup_checks_the_last_login_then_only_the_remaining_logins() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir()?;
-        let home = tmp.path();
-        let launcher = Launcher {
-            home: home.into(),
-            root: home.join(".codex"),
-            cache: home.join("cache"),
-            native: home.join("fixture"),
-            ..Launcher::new()?
-        };
-        let first = launcher.root.join("accounts/alpha");
-        let last = launcher.root.join("accounts/beta");
-        for dir in [&first, &last] {
-            mkdir(dir)?;
-            fs::write(dir.join("auth.json"), "fixture")?;
-        }
-        fs::write(
-            &launcher.native,
-            r#"#!/bin/sh
-cd "$(dirname "$0")"
-echo "${CODEX_HOME##*/}" >> calls
-read -r init
-echo '{"id":1,"result":{}}'
-read -r initialized
-read -r request
-id=2
-case "$request" in
-  *account/read*)
-    echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"a@example.org","planType":"sci"}}}'
-    read -r request
-    id=3 ;;
-esac
-used=100
-case "${CODEX_HOME##*/}" in alpha) used=4 ;; beta) test -e capped || used=75 ;; esac
-echo '{"id":'$id',"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":'$used'}}}}'
-"#,
-        )?;
-        fs::set_permissions(&launcher.native, fs::Permissions::from_mode(0o700))?;
-        save(&launcher.last_path(), &json!("../../unknown"))?;
-        assert_eq!(launcher.preview(), Some((first.clone(), false)));
-        launcher.remember(&last)?;
-        assert_eq!(launcher.preview(), Some((last.clone(), true)));
-        assert_eq!(launcher.best(Some(&last)).await?.0, last);
-        assert_eq!(fs::read_to_string(home.join("calls"))?, "beta\n");
-        fs::write(home.join("capped"), "")?;
-        assert_eq!(launcher.best(Some(&last)).await?.0, first);
-        let calls = fs::read_to_string(home.join("calls"))?;
-        assert_eq!(calls.lines().filter(|&s| s == "beta").count(), 2);
-        assert_eq!(calls.lines().filter(|&s| s == "alpha").count(), 1);
-        fs::write(first.join(".env"), "")?;
-        assert!(launcher.preview().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn cached_labels_never_grant_usage_or_survive_login_changes() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let auth = home.path().join("auth.json");
-        let path = home.path().join("label");
-        fs::write(&auth, "fixture")?;
-        let key = label_key(home.path()).unwrap();
-        let login = Login {
-            email: "a@example.org".into(),
-            plan: "sci".into(),
-            remaining: 100.,
-            ..Login::default()
-        };
-        login.save_label(&path, &key)?;
-        assert_eq!(path.metadata()?.mode() & 0o077, 0);
-        let cached = Login::cached_label(&path, &key).unwrap();
-        assert_eq!(cached.email, login.email);
-        assert_eq!(cached.remaining, 0.);
-        assert_eq!(read_json(&path).as_object().unwrap().len(), 3);
-        fs::write(&auth, "different login")?;
-        assert!(Login::cached_label(&path, &label_key(home.path()).unwrap()).is_none());
-        fs::remove_file(auth)?;
-        assert!(label_key(home.path()).is_none());
-        fs::File::open(&path)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
-        assert!(Login::cached_label(&path, &key).is_none());
-        fs::write(&path, "{")?;
-        assert!(Login::cached_label(&path, &key).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn select_by_email_then_plan_then_local_name() {
-        let mut logins =
-            [("snu", "sci"), ("personal", "free"), ("lab", "sci")].map(|(name, plan)| Login {
-                name: name.into(),
-                plan: plan.into(),
-                email: "a@example.org".into(),
-                ..Login::default()
-            });
-        label(&mut logins[..1]);
-        assert_eq!(logins[0].label, "a@example.org");
-        label(&mut logins);
-        assert_eq!(logins[1].label, "a@example.org:free");
-        assert_eq!(logins[2].label, "a@example.org:sci:lab");
-    }
-
-    #[test]
-    fn usage_needs_server_confirmation_and_all_windows() {
-        let mut login = Login::default();
-        let mut report = json!({"ordinaryUsageAllowed":true, "rateLimits":{
-            "limitId":"codex", "primary":{"usedPercent":10}, "secondary":{"usedPercent":85}
-        }});
-        login.usage(&report);
-        assert_eq!(login.remaining, 15.);
-        for change in [
-            json!({"secondary":{}}),
-            json!({"primary":{"usedPercent":100}}),
-            json!({"spendControlReached":true}),
-            json!({"rateLimitReachedType":"weekly"}),
-            json!({"limitId":"other"}),
-        ] {
-            let mut modified = report.clone();
-            modified["rateLimits"]
-                .as_object_mut()
-                .unwrap()
-                .extend(change.as_object().unwrap().clone());
-            login.usage(&modified);
-            assert_eq!(login.remaining, 0.);
-        }
-        report["ordinaryUsageAllowed"] = Value::Null;
-        login.usage(&report);
-        assert_eq!(login.remaining, 0.);
-    }
-
-    #[test]
-    fn managed_names_are_single_path_components() {
-        for name in ["", "../other", "/home", ".login-a", "A", "name with spaces"] {
-            assert!(!valid(name));
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let login = Login {
-            plan: "sci".into(),
-            email: "a@example.org".into(),
-            ..Login::default()
-        };
-        let name = login.suggested_name(tmp.path());
-        assert_eq!(name, "research-example");
-        mkdir(&tmp.path().join(name)).unwrap();
-        assert_eq!(login.suggested_name(tmp.path()), "research-example-2");
     }
 }

@@ -274,8 +274,6 @@ def install(prefix,native,launcher):
         (inline/'native').unlink(missing_ok=True)
     else:
         atomic_link(runtime/'bin/codex',inline/'native')
-    for account in ('codex1','codex2','codex-personal'):
-        atomic_link(HERE.parent/account,prefix/'bin'/account)
     # Keep the old renderer path valid for TUI clients that are still running.
     atomic_link(HERE/'render.py',inline/'render.py')
     atomic_link(HERE.parent/'defaults.toml',inline/'defaults.toml')
@@ -283,6 +281,7 @@ def install(prefix,native,launcher):
     atomic_link(Path(__file__).resolve(),prefix/'bin/codex-update')
     install_file(launcher,inline/'launcher')
     restore_codex(prefix)
+    run([inline/'launcher','accounts','link'])
     # Leave system npm, version managers and third-party launchers alone.
     npm=prefix/'bin/npm'
     cli=prefix/'lib/node_modules/npm/bin/npm-cli.js'

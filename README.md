@@ -121,19 +121,23 @@ workspaces and `codex accounts import` to enable shared history.
 See [the launcher guide](codex/inline/README.md) for account selection,
 optional rendering dependencies and SSH deployment.
 
-For a single account, authenticate on a new machine with:
+On a new machine, sign in and list the account shortcuts.
 
 ```bash
 codex login
+codex accounts
 ```
 
-To register separate personal and default accounts using Device Code login, run:
+Use device login to add as many accounts as needed. Press Ctrl+C when finished.
 
 ```bash
-bash codex/setup-two-accounts.sh
+codex accounts add
+codex accounts import
 ```
 
-It completes Device Code login in this order: `codex-personal` (personal account), then `codex` (default account). The two sessions are kept in `~/.codex-personal` and `~/.codex`, respectively, while both homes link `config.toml` to the shared `codex/config.toml` in this repository.
+With shared history enabled, `codex` checks each login and picks the one with
+the highest remaining percentage across its usage limits. To pin a login, use
+a shortcut such as `codex-isa.kim`. Its matching home is `~/.codex-isa.kim`.
 
 On Linux, `oh-my-zsh/apps-local-install.sh` also installs or updates the latest
 GitHub CLI at `~/.local/bin/gh` after verifying the official release checksum.

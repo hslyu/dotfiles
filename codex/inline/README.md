@@ -53,11 +53,13 @@ launcher tests from the repository root, use
 ## Accounts and saved chats
 
 ```sh
-codex accounts                               # Show logins, remaining usage and resets
+codex accounts                               # Show logins, remaining usage and shortcuts
+codex accounts link                          # Restore missing shortcuts without logging in
 codex accounts add                           # Sign in repeatedly, then press Ctrl+C to finish
 codex accounts import                        # Import existing local chats into ~/.codex
 codex resume                                 # Open the native picker across accounts and folders
 codex resume --last                          # Resume the most recently updated chat
+codex-isa.kim resume                         # Pin an account using its local shortcut
 codex --account user@example.org resume      # Select a login by email
 codex --account user@example.org:sci resume  # Select a workspace for a shared email
 codex --account auto resume                  # Compare all logins before opening the picker
@@ -67,11 +69,13 @@ codex --account other login --device-auth    # Register another account
 
 Use the first column of `codex accounts` as the selector. When an email occurs
 more than once the launcher adds the plan, then the local name if needed.
-The launcher uses `snu` for `~/.codex`, `research` for `~/.codex1`, and
-`personal` for `~/.codex-personal`. Existing scripts can still use the old names.
-New accounts get a private home under `~/.codex/accounts/NAME`. Each login keeps
-its own credentials and settings. `codex accounts add` names each successful login
-using the workspace or plan. Press Ctrl+C at the next device prompt to finish.
+The last column shows the matching `codex-NAME` command. Its `~/.codex-NAME`
+link points at the same login as `codex --account NAME`. Names come from the
+part of the email before `@`. If a name is taken, the launcher adds the plan
+and, if needed, a number. The launcher keeps these names local to each host.
+The primary login stays in `~/.codex`. Additional logins have private homes
+under `~/.codex/accounts/NAME`. Each login keeps its own credentials and
+settings. Press Ctrl+C at the next device prompt to finish adding accounts.
 The launcher skips an existing combination of user and workspace.
 `codex accounts import` copies chats into
 `~/.codex` and preserves the source homes. Run it again after any sessions from
@@ -79,22 +83,28 @@ before the import finish to pick up their latest turns. Use `/resume` within a
 running session to open the same picker. Use `codex resume --include-non-interactive`
 to include background and scripted sessions.
 
-With shared history enabled, `codex` opens the editable composer while checking
-the last interactive login. You can type or paste during startup. If that login
-has no confirmed allowance, the launcher checks the others in parallel and
-chooses the one with the most remaining capacity. With no saved choice it
-checks everyone. The CLI opens the selected session only after confirmation.
-If none qualify, startup stops. The account stays fixed for the session.
+With shared history enabled, each interactive `codex` launch checks all
+logins in parallel and selects the one with the highest remaining percentage.
+For each login the launcher uses the lowest percentage across all reported
+windows. For example, 99% left over five hours and 51% left over seven days
+counts as 51%. Ties favor the default login, then local names in sorted order.
 
-Use `--account auto` to compare all logins before launch. A named `--account`
-or an inherited `CODEX_HOME` pins a login. Older builds and homes with a
-per-account `.env` use the pre-launch check so startup reads the correct
+A spending cap can coexist with included usage. A login qualifies when the
+server confirms ordinary usage is allowed, reports no active rate limit and
+shows capacity in every window. A credit balance alone never qualifies a login.
+The launcher skips logins whose usage it cannot verify. If none qualify,
+startup stops.
+You can type or paste during the check. The login stays fixed for the session.
+
+Use `--account auto` for the same comparison before launch. A named
+`--account`, a shortcut or an inherited `CODEX_HOME` pins a login.
+Older builds and homes with a per-account `.env` use the pre-launch check
+so startup reads the correct
 environment. Deferred startup uses a private, per-process home link and a
 local socket. The launcher removes them when the CLI exits.
 
-The launcher saves the last local account name and caches email and plan
-labels for up to 24 hours in owner-only files under
-`$XDG_CACHE_HOME/codex-inline/account-labels` (by default
+The launcher caches email and plan labels for up to 24 hours in owner-only
+files under `$XDG_CACHE_HOME/codex-inline/account-labels` (by default
 `~/.cache/codex-inline/account-labels`). Changes to the login file, account
 config or reported plan trigger a fresh lookup. Run `codex accounts` to refresh
 all labels. Usage limits and credentials are never stored in this cache.
@@ -153,8 +163,9 @@ build caches stay in `~/.cache/codex-inline`.
 Keep this checkout available after installation.
 
 To deploy the patch to an SSH host, push the desired commit to `origin/main`
-and run `bash ~/dotfiles/codex/deploy-inline.sh SSH_HOST`. The script builds
-against the host's installed Codex version from a separate release checkout.
+and run `bash ~/dotfiles/codex/deploy-inline.sh SSH_HOST`. The script tests
+the launcher in a separate release checkout before installing it against
+the host's existing Codex version. Local edits in `~/dotfiles` stay intact.
 Pass `--launchers-only` before the host name to keep its active patched build.
 
 - `patch.py` connects the renderer to Codex Markdown, viewed images, terminal

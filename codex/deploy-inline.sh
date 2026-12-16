@@ -34,9 +34,14 @@ if [[ ! -e "$release_dir" ]]; then
   git -C "$repo_dir" worktree add --detach "$release_dir" "$commit"
 fi
 [[ "$(git -C "$release_dir" rev-parse HEAD)" == "$commit" ]]
+if [[ -n "$(git -C "$release_dir" status --porcelain -- codex)" ]]; then
+  printf '[codex-inline] Local changes in release directory %s\n' "$release_dir" >&2
+  exit 1
+fi
+cargo test --quiet --locked --release --manifest-path "$release_dir/codex/launcher/Cargo.toml" \
+  --target-dir "${XDG_CACHE_HOME:-$HOME/.cache}/codex-inline/launcher-target"
 python3 "$release_dir/codex/update.py" "$update_mode"
 "$HOME/.local/bin/codex" --version
-"$HOME/.local/bin/codex-personal" --version
 printf '[codex-inline] Deployed %s on %s (existing dotfiles changes preserved)\n' "$commit" "$(hostname)"
 REMOTE
 done

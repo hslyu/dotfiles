@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-personal_home="${CODEX_PERSONAL_HOME:-$HOME/.codex-personal}"
-mkdir -p "$personal_home"
-launcher="$(dirname "${BASH_SOURCE[0]}")/codex"
-[[ -x "$launcher" ]] || launcher="$HOME/.local/bin/codex"
-exec env CODEX_HOME="$personal_home" "$launcher" "$@"
