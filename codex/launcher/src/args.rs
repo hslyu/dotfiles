@@ -127,18 +127,33 @@ impl Mode {
         if !self.model && !self.tier {
             return args;
         }
-        let settings = fs::read_to_string(dir.join("defaults.toml"))
-            .ok()
-            .and_then(|s| s.parse::<toml::Table>().ok())
-            .unwrap_or_default();
-        let setting = |key: &str| settings.get(key).and_then(toml::Value::as_str);
+        // Account homes point at one live config. Use packaged values only
+        // as fallbacks, so a model or tier changed in the TUI stays selected.
+        let read = |path| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.parse::<toml::Table>().ok())
+                .unwrap_or_default()
+        };
+        let defaults = read(dir.join("defaults.toml"));
+        let settings = read(home.join("config.toml"));
+        let setting = |key: &str| {
+            settings
+                .get(key)
+                .or_else(|| defaults.get(key))
+                .and_then(toml::Value::as_str)
+        };
         let mut set =
             |key: &str, value: &str| args.push(format!("{key}={}", serde_json::Value::from(value)));
         if self.model {
             let fallback = setting("model").unwrap_or("gpt-6.3-astra");
             let effort = setting("model_reasoning_effort").unwrap_or("medium");
-            let catalog = read_json(&home.join("models_cache.json"));
-            set("model", latest_astra(&catalog, fallback, effort));
+            if settings.get("model").is_some() && settings.get("model") != defaults.get("model") {
+                set("model", fallback);
+            } else {
+                let catalog = read_json(&home.join("models_cache.json"));
+                set("model", latest_astra(&catalog, fallback, effort));
+            }
             set("model_reasoning_effort", effort);
         }
         if self.tier {
@@ -261,5 +276,30 @@ mod tests {
                 ]
             );
         }
+    }
+    #[test]
+    fn live_settings_override_packaged_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("defaults.toml"), "model = 'gpt-6.3-astra'").unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            "model = 'gpt-6.1-astra'\nmodel_reasoning_effort = 'high'\nservice_tier = 'default'",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-6.9-astra","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Mode::parse(&[]).defaults(dir, dir),
+            [
+                r#"model="gpt-6.1-astra""#,
+                r#"model_reasoning_effort="high""#,
+                r#"service_tier="default""#,
+            ]
+        );
+        assert!(Mode::parse(&["resume"]).defaults(dir, dir).is_empty());
     }
 }

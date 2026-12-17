@@ -249,3 +249,69 @@ async fn shortcuts_share_one_launcher_and_pin_the_selected_home() -> Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn settings_are_live_across_existing_and_new_accounts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let launcher = fixture(tmp.path())?;
+    mkdir(&launcher.dir)?;
+    mkdir(&launcher.home.join(".local/bin"))?;
+    let old = launcher.root.join("accounts/existing");
+    mkdir(&old.join("rules"))?;
+    fs::write(old.join("rules/default.rules"), "saved rule")?;
+    fs::write(old.join("config.toml"), "old = true")?;
+    fs::write(old.join("auth.json"), "private")?;
+    fs::write(old.join(".env"), "private")?;
+    let primary = launcher.root.join("config.toml");
+    let target = tmp.path().join("dotfiles.toml");
+    fs::write(&target, "model = 'first'")?;
+    symlink(&target, &primary)?;
+    for _ in 0..2 {
+        launcher.accounts(&["link"]).await?;
+    }
+    let backups =
+        fs::read_dir(tmp.path().join(".codex-backups"))?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(backups.len(), 1);
+    let saved = backups[0].path();
+    assert_eq!(fs::read_to_string(saved.join("config.toml"))?, "old = true");
+    assert_eq!(
+        fs::read_to_string(saved.join("rules/default.rules"))?,
+        "saved rule"
+    );
+    let new = launcher.select("new", &["login", "--device-auth"]).await?;
+    assert_eq!(
+        fs::read_to_string(new.join("config.toml"))?,
+        "model = 'first'"
+    );
+    fs::write(new.join("config.toml"), "model = 'second'")?;
+    assert_eq!(fs::read_to_string(&primary)?, "model = 'second'");
+    fs::write(new.join("AGENTS.md"), "shared")?;
+    fs::write(new.join("rules/default.rules"), "rule")?;
+    fs::write(new.join("skills/test"), "skill")?;
+    for file in [
+        "config.toml",
+        "AGENTS.md",
+        "rules/default.rules",
+        "skills/test",
+    ] {
+        assert_eq!(
+            old.join(file).canonicalize()?,
+            launcher.root.join(file).canonicalize()?
+        );
+    }
+    for file in ["auth.json", ".env"] {
+        assert_eq!(fs::read_to_string(old.join(file))?, "private");
+        assert!(!new.join(file).is_symlink() && !new.join(file).exists());
+    }
+    // The add flow prepares a temporary home before device login, then renames it.
+    let tmp_login = tempfile::tempdir_in(launcher.root.join("accounts"))?;
+    launcher.share_settings(tmp_login.path())?;
+    let added = launcher.root.join("accounts/added");
+    fs::rename(tmp_login.path(), &added)?;
+    launcher.link_account("added", &added)?;
+    assert_eq!(
+        fs::read_to_string(added.join("config.toml"))?,
+        "model = 'second'"
+    );
+    Ok(())
+}

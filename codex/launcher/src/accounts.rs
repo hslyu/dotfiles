@@ -1,4 +1,5 @@
 mod probe;
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -125,6 +126,7 @@ impl Launcher {
                 path.display()
             );
         }
+        self.share_settings(dir)?;
         for (path, target) in links {
             if !path.is_symlink() {
                 symlink(target, &path)
@@ -287,6 +289,7 @@ impl Launcher {
         let temp = tempfile::Builder::new()
             .prefix(".login-")
             .tempdir_in(parent)?;
+        self.share_settings(temp.path())?;
         let status = self
             .for_account(temp.path())
             .args(["login", "--device-auth"])

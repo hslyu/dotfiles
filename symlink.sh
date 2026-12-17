@@ -35,10 +35,7 @@ backup_and_link oh-my-zsh/starship.toml ~/.config
 
 if [[ -f "${CURRENT_DIR}/codex/config.toml" ]]; then
 	backup_and_link codex/config.toml ~/.codex
-	for codex_home in ~/.codex/accounts/*; do
-		[[ -d "$codex_home" && ! -L "$codex_home" ]] || continue
-		[[ -e "$codex_home/config.toml" ]] || backup_and_link codex/config.toml "$codex_home"
-	done
+	# The launcher links managed accounts to this primary home during install.
 fi
 
 if [[ -d "${CURRENT_DIR}/wezterm" ]]; then

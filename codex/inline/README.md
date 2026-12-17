@@ -19,13 +19,11 @@ runtime. With a matching installed runtime, startup
 and account queries run directly in Rust. The original npm entry point remains
 available as a fallback. Python handles installation, legacy cache lookup,
 explicit history imports and display math.
-New sessions launched through `codex` use the latest visible Astra model
-that supports medium reasoning in the selected account's cached model list.
-Fast mode stays enabled. The launcher reads `../defaults.toml` for the reasoning
-effort, service tier and fallback model when the cache has no compatible Astra.
-This file is shared
-across hosts. Account config files hold local settings such as trusted paths.
-Explicit command-line settings and resumed sessions keep their own choices.
+New sessions take their model, reasoning effort and service tier from the
+shared config, with fallbacks in `../defaults.toml`. The packaged Astra model
+selects the latest compatible Astra in the chosen login's catalog. A different
+configured model stays pinned. Explicit command-line overrides and saved
+session settings still take precedence.
 Launching a session only checks the cache; builds run through the updater.
 The last installed build remains active while sources are edited or rebuilt.
 Each build applies a fixed source snapshot. The updater activates it only after
@@ -54,7 +52,7 @@ launcher tests from the repository root, use
 
 ```sh
 codex accounts                               # Show logins, remaining usage and shortcuts
-codex accounts link                          # Restore missing shortcuts without logging in
+codex accounts link                          # Repair shortcuts and shared settings
 codex accounts add                           # Sign in repeatedly, then press Ctrl+C to finish
 codex accounts import                        # Import existing local chats into ~/.codex
 codex resume                                 # Open the native picker across accounts and folders
@@ -74,8 +72,7 @@ link points at the same login as `codex --account NAME`. Names come from the
 part of the email before `@`. If a name is taken, the launcher adds the plan
 and, if needed, a number. The launcher keeps these names local to each host.
 The primary login stays in `~/.codex`. Additional logins have private homes
-under `~/.codex/accounts/NAME`. Each login keeps its own credentials and
-settings. Press Ctrl+C at the next device prompt to finish adding accounts.
+under `~/.codex/accounts/NAME`. Each login keeps its own credentials. Press Ctrl+C at the next device prompt to finish adding accounts.
 The launcher skips an existing combination of user and workspace.
 `codex accounts import` copies chats into
 `~/.codex` and preserves the source homes. Run it again after any sessions from
@@ -85,6 +82,26 @@ with shared history enabled, the sidebar also lists its saved, unarchived
 side chats across logins. Open a side chat to read its messages. They stay
 separate from the main conversation's model context. Use `codex resume --include-non-interactive`
 to include background and scripted sessions.
+
+### Shared settings
+
+On each host, edit `~/.codex/config.toml` or change preferences in any
+managed login. All managed homes link to the primary config, including its
+approval policy, sandbox, model, TUI, MCP and project trust settings.
+This also shares any values you write directly into the config.
+The primary home's `AGENTS.md`, `AGENTS.override.md`, `hooks.json`, `hooks/`,
+`agents/`, `rules/`, `skills/`, `prompts/` and `themes/` are shared too.
+Credentials, `.env`, account caches and runtime databases stay separate.
+History sharing is configured independently.
+
+The updater runs `codex accounts link`. Each account's previous settings are
+moved to a private `~/.codex-backups/settings-NAME-*` directory before linking.
+The primary settings win. Review the backup for custom rules or settings
+you want to bring over. Both `codex accounts add` and
+`codex --account NAME login --device-auth` link new accounts automatically.
+Existing conversations can restore their own saved permissions on resume.
+
+### Login selection
 
 With shared history enabled, each interactive `codex` launch checks all
 logins in parallel and selects the one with the highest remaining percentage.
