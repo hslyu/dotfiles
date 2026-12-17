@@ -64,9 +64,15 @@ def prepare(kind, source, cols, cwd):
     cell = tmux_geometry() if os.environ.get('TMUX') else CELL
     if cell is None: raise ValueError('Native tmux Sixel support and valid cell dimensions are required')
     cols = max(24, min(cols, 240))
+    # Hash the complete display so $$x$$ and \[x\] keep distinct copy text.
+    identity = source
+    if kind == 'display_math':
+        if (source[:2], source[-2:]) not in (('$$', '$$'), (r'\[', r'\]')):
+            raise ValueError('Expected display math delimiters')
+        source = source[2:-2]
     if len(source.encode()) > 8192:
         raise ValueError('Media source is too long')
-    if kind not in ('math', 'image'): raise ValueError('Unknown media kind')
+    if kind not in ('math', 'display_math', 'image'): raise ValueError('Unknown media kind')
     if kind == 'image':
         if source.startswith('file://'):
             from urllib.parse import unquote, urlsplit
@@ -84,14 +90,13 @@ def prepare(kind, source, cols, cwd):
     else:
         if re.search(r'\\(?:input|include|write|read|openin|openout|catcode|csname|def|let|loop|special|usepackage|documentclass|pdf\w*)\b',source):
             raise ValueError('Only mathematical LaTeX is supported')
-        identity=source
     key=hashlib.sha256(f'v3:{kind}:{cols}:{cell}:{MEDIA_SCALE}:{identity}'.encode()).hexdigest()[:16]
     directory=CACHE/key
     metadata=directory/'media.json'
     if metadata.exists(): return json.loads(metadata.read_text())
     Image = pillow()
     directory.mkdir(parents=True,exist_ok=True)
-    if kind=='math':
+    if kind in ('math', 'display_math'):
         with tempfile.TemporaryDirectory(prefix='codex-math-') as temporary:
             work=Path(temporary)
             (work/'math.tex').write_text(TEMPLATE % source)

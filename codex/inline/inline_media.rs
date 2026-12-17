@@ -132,6 +132,74 @@ fn helper() -> Option<std::ffi::OsString> {
     .then(|| std::env::var_os("CODEX_INLINE_RENDERER"))
     .flatten()
 }
+
+// Layouts can outlive the raster cache. Keep TeX in this process only, keyed
+// by the renderer identity (including delimiters), never in the terminal grid.
+static MATH_SOURCE: OnceLock<Mutex<HashMap<String, Box<str>>>> = OnceLock::new();
+
+fn math_marker() -> &'static regex_lite::Regex {
+    static RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex_lite::Regex::new("\u{e000}([0-9a-f]{16}):([0-9]{2}):([0-9]{1,3})\u{e001}").unwrap()
+    })
+}
+
+// An image may extend well beyond the last character of its hidden marker.
+// Select the whole marker even if both drag endpoints are in that extension.
+pub(crate) fn math_hit(line: &str, column: usize) -> Option<std::ops::Range<usize>> {
+    if !line.contains('\u{e000}') {
+        return None;
+    }
+    let caps = math_marker().captures(line)?;
+    let marker = caps.get(0)?;
+    let left = unicode_width::UnicodeWidthStr::width(&line[..marker.start()]);
+    let width = caps[3].parse::<usize>().ok()?;
+    if !MATH_SOURCE.get()?.lock().ok()?.contains_key(&caps[1]) {
+        return None;
+    }
+    let edge = if column < left {
+        marker.start()
+    } else {
+        marker.end()
+    };
+    Some(if (left..left + width).contains(&column) {
+        marker.range()
+    } else {
+        edge..edge
+    })
+}
+
+// Convert only after selection offsets and Markdown styles have been resolved.
+// Adjacent slices of one picture produce one formula, even starting mid-image.
+pub(crate) fn copy_math(text: String) -> String {
+    if !text.contains('\u{e000}') {
+        return text;
+    }
+    let Some(sources) = MATH_SOURCE.get().and_then(|m| m.lock().ok()) else {
+        return text;
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut previous = None;
+    for caps in math_marker().captures_iter(&text) {
+        let key = caps.get(1).unwrap().as_str();
+        let Some(source) = sources.get(key) else {
+            continue;
+        };
+        let marker = caps.get(0).unwrap();
+        let row = caps[2].parse::<usize>().unwrap();
+        let gap = &text[cursor..marker.start()];
+        if previous != Some((key, row)) || !gap.trim().is_empty() {
+            out.push_str(gap);
+            out.push_str(source);
+        }
+        previous = Some((key, row + 1));
+        cursor = marker.end();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 pub(crate) fn render(
     kind: &str,
     source: &str,
@@ -173,7 +241,7 @@ pub(crate) fn render(
                     inline_raster::prepare_image
                 })(source, cwd.unwrap_or(Path::new(".")), cols as u16, cell);
             }
-            if kind != "math" {
+            if kind != "display_math" {
                 return None;
             }
             let mut child = Command::new("python3")
@@ -186,11 +254,18 @@ pub(crate) fn render(
                 .ok()?;
             child.stdin.take()?.write_all(request.as_bytes()).ok()?;
             let output = child.wait_with_output().ok()?;
-            output
-                .status
-                .success()
-                .then(|| serde_json::from_slice::<Media>(&output.stdout).ok())
-                .flatten()
+            if !output.status.success() {
+                return None;
+            }
+            let media = serde_json::from_slice::<Media>(&output.stdout).ok()?;
+            // Register once per cache miss, never lock the source map on redraw.
+            MATH_SOURCE
+                .get_or_init(Default::default)
+                .lock()
+                .ok()?
+                .entry(media.key.clone())
+                .or_insert_with(|| Box::from(source));
+            Some(media)
         })
         .as_ref()?;
     Some(media_markers(media))
@@ -365,6 +440,34 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
 #[cfg(test)]
 mod viewport_tests {
     use super::*;
+
+    #[test]
+    fn partial_and_repeated_formula_selections_preserve_source() {
+        let source = r"\[\frac{a_1}{b^2}\]";
+        let media = Media {
+            key: "8499deeceeaa4321".into(),
+            cols: 42,
+            rows: 3,
+            cell: [8, 16],
+        };
+        MATH_SOURCE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(media.key.clone(), Box::from(source));
+        let markers = media_markers(&media);
+        let middle = markers.lines().nth(1).unwrap();
+        assert_eq!(math_hit(middle, 40), Some(0..middle.len()));
+        assert_eq!(math_hit(middle, 42), Some(middle.len()..middle.len()));
+        assert_eq!(copy_math(middle.to_owned()), source);
+        assert_eq!(
+            copy_math(format!("앞\n{markers}\n{markers}\n뒤")),
+            format!("앞\n{source}\n{source}\n뒤")
+        );
+        let image = "\u{e000}eeeeeeeeeeeeeeee:00:12\u{e001}";
+        assert_eq!(math_hit(image, 1), None);
+        assert_eq!(copy_math(image.to_owned()), image);
+    }
 
     #[test]
     fn wide_text_in_the_left_pane_does_not_split_a_right_pane_formula() {

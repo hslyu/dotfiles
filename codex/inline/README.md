@@ -80,7 +80,10 @@ The launcher skips an existing combination of user and workspace.
 `codex accounts import` copies chats into
 `~/.codex` and preserves the source homes. Run it again after any sessions from
 before the import finish to pick up their latest turns. Use `/resume` within a
-running session to open the same picker. Use `codex resume --include-non-interactive`
+running session to open the same picker. After resuming a local conversation
+with shared history enabled, the sidebar also lists its saved, unarchived
+side chats across logins. Open a side chat to read its messages. They stay
+separate from the main conversation's model context. Use `codex resume --include-non-interactive`
 to include background and scripted sessions.
 
 With shared history enabled, each interactive `codex` launch checks all
@@ -127,6 +130,13 @@ If a future Codex release changes the source layout, the hook reports the build
 failure and log location. The native CLI remains usable. After updating the
 patch, run `codex-update --no-upgrade` again. For an npm installation outside
 the managed prefix, use `codex-update` for upgrades.
+
+## Copying display math
+
+Drag across any part of a rendered formula in the transcript to copy the
+original LaTeX, including its `$$…$$` or `\[…\]` delimiters. Selecting several
+rows of one formula copies it once. Use the ordinary Codex selection gesture.
+A selection made directly by the terminal or tmux cannot access the source.
 
 ## Sidebar previews
 

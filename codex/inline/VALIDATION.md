@@ -1,3 +1,21 @@
+# Codex 0.177.4 regression checks — 2026-12-17
+
+Patch fingerprint `6735fff5c66fdbb8`. Run the launcher tests from the README
+and check the following with isolated homes before promoting a new release.
+
+| Scenario | Expected result |
+| --- | --- |
+| Resume a parent with an attached side chat under its original login | The saved chat opens and shows its earlier answer. |
+| Switch logins with shared history enabled and resume the parent | The same chat opens from the sidebar. |
+| Repeat without shared history using a different login on the same store | The other login's saved chat stays hidden. |
+| Drag inside the left or right half of a wide display formula | The clipboard contains the complete original LaTeX. |
+| Select two displays with identical bodies and different delimiters, in either direction | Each appears once with its own delimiters and the intervening text. |
+| Select ordinary text between formulas | Only the selected text is copied. |
+
+The local mock provider and terminal tests passed on Linux x86_64.
+The account filter change is limited to saved side chat discovery.
+The deletion query retains its original account scope.
+
 # Codex 0.172.0 compatibility — 2026-11-30
 
 Installed CLI: `0.172.0`, fingerprint `0227fbc9293e177f`.

@@ -74,7 +74,7 @@ def apply(root):
     change('markdown_render/math.rs','        let mut result = Self {',"        Self::new_with_cwd(input, options, width, None)\n    }\n\n    pub(super) fn new_with_cwd(input: &'a str, options: Options, width: Option<usize>, cwd: Option<&std::path::Path>) -> Self {\n        let mut result = Self {")
     change('markdown_render/math.rs',r'''        if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") {''',r'''        if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") && !input.contains("![") {''')
     if '                render::render(formula, display)' in edits['markdown_render/math.rs']:
-        change('markdown_render/math.rs','                render::render(formula, display)','                (if display { crate::inline_media::render("math", formula, width, cwd) } else { None })\n                    .or_else(|| render::render(formula, display))')
+        change('markdown_render/math.rs','                render::render(formula, display)','                (if display { crate::inline_media::render("display_math", &input[span.clone()], width, cwd) } else { None })\n                    .or_else(|| render::render(formula, display))')
     else:
         # Codex 0.166 returns a layout with MathMode and required_width. Keep
         # that fallback and its width checks; native media replaces only a
@@ -86,7 +86,7 @@ def apply(root):
                 && formula.len() < MAX_MATH_BYTES
                 && !containers.peek().is_some_and(|range| range.contains(&start))
             {
-                crate::inline_media::render("math", formula, width, cwd)
+                crate::inline_media::render("display_math", &input[span.clone()], width, cwd)
             } else {
                 None
             })
@@ -168,8 +168,20 @@ def apply(root):
                 return None;
             }
         }''')
+    # Keep the logical marker intact until both plaintext and Markdown have
+    # resolved their byte offsets, including drags starting inside an image.
+    change('transcript_view/text.rs', '        let offsets = &row.visual.as_ref()?.offsets;\n        let column = usize::from(column).saturating_sub(row.first_column);',
+           '''        let column = usize::from(column).saturating_sub(row.first_column);
+        if let Some(hit) = crate::inline_media::math_hit(&self.text[row.source.clone()], column) {
+            return Some(row.source.start + hit.start..row.source.start + hit.end);
+        }
+        let offsets = &row.visual.as_ref()?.offsets;''')
+    change('transcript_view/selection.rs', '        Some(text)\n    }\n\n    /// A PRIMARY write',
+           '        Some(crate::inline_media::copy_math(text))\n    }\n\n    /// A PRIMARY write')
+    change('markdown_copy.rs', '    (out, CopyFormat::Markdown)\n}',
+           '    (crate::inline_media::copy_math(out), CopyFormat::Markdown)\n}')
     patch_account_startup(root, change)
-    patch_shared_history(root, change)
+    patch_shared_history(root, change, edits)
     patch_terminal(root, change)
     for name,text in edits.items(): (root/name).write_text(text)
     for name in ('frame_output.rs', 'inline_media.rs', 'inline_kitty.rs'):
@@ -251,7 +263,7 @@ def patch_account_startup(root, change):
 ''' + marker)
 
 
-def patch_shared_history(root, change):
+def patch_shared_history(root, change, edits):
     # Use the resolved SQLite root for rollout files and locks when opted in.
     change('../../core/src/rollout.rs', '''impl codex_rollout::RolloutConfigView for Config {
     fn codex_home(&self) -> &std::path::Path {
@@ -293,6 +305,34 @@ impl codex_rollout::RolloutConfigView for Config {
         cli.no_daemon = true;
     }
 ''' + '\n' + marker)
+
+    # The saved-chat picker may span local logins. Leave the shared query
+    # builder alone: parent deletion also uses it to enumerate children.
+    side = 'app_server_session/side_chat_history.rs'
+    if (root/side).is_file():
+        focus = 'app/side_focus.rs'
+        change(focus, '        let codex_home = self.config.codex_home.clone();',
+               '''        let shared_history = self.config.shared_history_home().is_some();
+        let codex_home = self.config.history_home().to_path_buf();''')
+        change(focus, '.list_saved_side_chats(parent, codex_home.as_path())',
+               '.list_saved_side_chats(parent, codex_home.as_path(), shared_history)')
+        change(side, '''        codex_home: &Path,
+    ) -> Result<Vec<SideChat>> {
+        let Some(query) = self.attached_side_chat_query(parent).await? else {''',
+               '''        codex_home: &Path,
+        shared_history: bool,
+    ) -> Result<Vec<SideChat>> {
+        let Some(mut query) = self.attached_side_chat_query(parent).await? else {''')
+        change(side, '        let threads = self.list_attached_threads(query).await?;',
+               '''        query.current_account_only = !shared_history;
+        let threads = self.list_attached_threads(query).await?;''')
+        # Upstream test fixtures use isolated homes. Keep their account filter.
+        for test in ('app/tests.rs', 'app/tests/side_chat_policy_tests.rs'):
+            if (root/test).is_file():
+                text = edits[test] if test in edits else (root/test).read_text()
+                edits[test] = text.replace(
+                    '.list_saved_side_chats(parent, app.config.codex_home.as_path())',
+                    '.list_saved_side_chats(parent, app.config.codex_home.as_path(), false)')
 
     # Only local picker requests opt out of account-scoped discovery.
     picker = 'resume_picker.rs'

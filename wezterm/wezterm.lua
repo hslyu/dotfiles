@@ -85,6 +85,9 @@ local config = {
 
 	enable_scroll_bar = true,
 	scrollback_lines = 30000,
+	-- tmux can briefly drop mouse reporting while redrawing inline images.
+	-- Don't turn those wheel events into arrow keys in the Codex prompt.
+	alternate_buffer_wheel_scroll_speed = 0,
 
 	enable_kitty_graphics = true,
 }
