@@ -88,7 +88,10 @@ to include background and scripted sessions.
 On each host, edit `~/.codex/config.toml` or change preferences in any
 managed login. All managed homes link to the primary config, including its
 approval policy, sandbox, model, TUI, MCP and project trust settings.
-This also shares any values you write directly into the config.
+Named profiles (`~/.codex/NAME.config.toml`) are linked on registration
+and refreshed when launching with `-p` or `--profile`. A profile can override
+the shared model and service tier. Values stored directly in a shared config
+are visible to every managed login on this host.
 The primary home's `AGENTS.md`, `AGENTS.override.md`, `hooks.json`, `hooks/`,
 `agents/`, `rules/`, `skills/`, `prompts/` and `themes/` are shared too.
 Credentials, `.env`, account caches and runtime databases stay separate.

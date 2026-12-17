@@ -13,19 +13,30 @@ const FILES: &[&str] = &[
 const DIRS: &[&str] = &["agents", "hooks", "prompts", "rules", "skills", "themes"];
 
 impl Launcher {
-    pub(super) fn share_settings(&self, home: &Path) -> Result<()> {
+    pub(crate) fn share_settings(&self, home: &Path) -> Result<()> {
         if home == self.root {
             return Ok(());
         }
         ensure!(home.is_dir() && !home.is_symlink(), "Invalid account home");
         let mut backup = None;
-        for name in DIRS.iter().chain(FILES) {
+        let mut profiles = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().into_string()
+                && name.ends_with(".config.toml")
+                && entry.path().is_file()
+            {
+                profiles.push(name);
+            }
+        }
+        let standard = DIRS.iter().chain(FILES).copied();
+        for name in standard.chain(profiles.iter().map(String::as_str)) {
             let src = self.root.join(name);
             let dst = home.join(name);
             if fs::read_link(&dst).is_ok_and(|target| target == src) {
                 continue;
             }
-            if DIRS.contains(name) {
+            if DIRS.contains(&name) {
                 mkdir(&src)?;
             }
             // Link to the primary path, not its resolved dotfiles checkout.

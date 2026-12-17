@@ -278,6 +278,11 @@ async fn settings_are_live_across_existing_and_new_accounts() -> Result<()> {
         fs::read_to_string(saved.join("rules/default.rules"))?,
         "saved rule"
     );
+    fs::write(
+        launcher.root.join("lab.config.toml"),
+        "service_tier = 'default'",
+    )?;
+    launcher.accounts(&["link"]).await?;
     let new = launcher.select("new", &["login", "--device-auth"]).await?;
     assert_eq!(
         fs::read_to_string(new.join("config.toml"))?,
@@ -292,6 +297,7 @@ async fn settings_are_live_across_existing_and_new_accounts() -> Result<()> {
         "config.toml",
         "AGENTS.md",
         "rules/default.rules",
+        "lab.config.toml",
         "skills/test",
     ] {
         assert_eq!(

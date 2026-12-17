@@ -293,6 +293,12 @@ impl Launcher {
             args => (shortcut, args),
         };
         let mode = Mode::parse(args);
+        // Profiles may have been created since the last accounts link.
+        if mode.profile {
+            for (_, home) in self.homes()? {
+                self.share_settings(&home)?;
+            }
+        }
         let inherited = env_path("CODEX_HOME");
         if name.is_none() && shared && mode.interactive && inherited.is_none() {
             if terminal()

@@ -55,6 +55,7 @@ pub struct Mode {
     pub interactive: bool,
     pub history: bool,
     pub auto: bool,
+    pub profile: bool,
     model: bool,
     tier: bool,
 }
@@ -74,6 +75,9 @@ impl Mode {
             ) || arg.starts_with("--remote=")
         });
         let exec = matches!(args.first(), Some(&"exec" | &"e"));
+        let profile = args.iter().take_while(|a| **a != "--").any(|arg| {
+            arg.starts_with("-p") || *arg == "--profile" || arg.starts_with("--profile=")
+        });
         let mut model = true;
         let mut tier = true;
         let mut flags = args[usize::from(exec)..].iter().copied();
@@ -87,10 +91,7 @@ impl Mode {
                 break;
             }
             let value = VALUES.contains(&arg).then(|| flags.next()).flatten();
-            if arg.starts_with("-m")
-                || arg.starts_with("-p")
-                || matches!(arg.split('=').next(), Some("--model" | "--profile"))
-            {
+            if arg.starts_with("-m") || arg == "--model" || arg.starts_with("--model=") {
                 model = false;
             }
             let config = match arg {
@@ -117,8 +118,9 @@ impl Mode {
             interactive,
             auto,
             history,
-            model: model && new_session,
-            tier: tier && new_session,
+            profile,
+            model: model && new_session && !profile,
+            tier: tier && new_session && !profile,
         }
     }
 
@@ -228,7 +230,14 @@ mod tests {
         assert!(mode.interactive && !mode.model && mode.tier);
         let mode = Mode::parse(&["exec", "--config=service_tier='flex'", "prompt"]);
         assert!(!mode.interactive && mode.model && !mode.tier);
-        assert!(!Mode::parse(&["-psaved"]).model);
+        for args in [
+            &["-psaved"][..],
+            &["--profile", "saved"],
+            &["--profile=saved"],
+        ] {
+            let mode = Mode::parse(args);
+            assert!(mode.profile && !mode.model && !mode.tier);
+        }
     }
 
     #[test]
