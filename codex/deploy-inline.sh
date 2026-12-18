@@ -15,7 +15,8 @@ fi
 
 for host in "$@"; do
   printf '[codex-inline] Deploying %s to %s\n' "$commit" "$host"
-  ssh -o ClearAllForwardings=yes -o BatchMode=yes -o ConnectTimeout=10 "$host" bash -s -- "$commit" "$update_mode" <<'REMOTE'
+  # Never seed an interactive ControlMaster with its ropen forwards disabled.
+  ssh -S none -o ClearAllForwardings=yes -o BatchMode=yes -o ConnectTimeout=10 "$host" bash -s -- "$commit" "$update_mode" <<'REMOTE'
 set -euo pipefail
 commit="$1"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
@@ -38,6 +39,7 @@ if [[ -n "$(git -C "$release_dir" status --porcelain -- codex)" ]]; then
   printf '[codex-inline] Local changes in release directory %s\n' "$release_dir" >&2
   exit 1
 fi
+python3 "$release_dir/codex/test_release.py"
 cargo test --quiet --locked --release --manifest-path "$release_dir/codex/launcher/Cargo.toml" \
   --target-dir "${XDG_CACHE_HOME:-$HOME/.cache}/codex-inline/launcher-target"
 python3 "$release_dir/codex/update.py" "$update_mode"

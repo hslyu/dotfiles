@@ -132,6 +132,25 @@ files under `$XDG_CACHE_HOME/codex-inline/account-labels` (by default
 config or reported plan trigger a fresh lookup. Run `codex accounts` to refresh
 all labels. Usage limits and credentials are never stored in this cache.
 
+## Terminal performance
+
+The updater uses the Cargo `inline-release` profile for the whole CLI. It
+inherits `release`, uses optimization level 3, strips symbols and disables
+cross-crate LTO to limit peak linker memory. The first rebuild may take
+several minutes. The profile name and patch sources determine the cache key.
+Existing sessions keep their running binary. Restart Codex after installation.
+
+On SSH connections Codex draws the sidebar at its final width immediately.
+This avoids repeated transcript wrapping and intermediate frames during the
+slide. Local terminals retain the configured animation preference. Mouse
+selection, wheel events, and other animations use their existing behavior.
+
+Run `python3 codex/test_release.py` from the repository root to check the
+build profile, binary lookup, cache separation and sidebar patch. Deployment
+runs these checks and the launcher tests in the release checkout. Its SSH
+connection is isolated so the next interactive login can use its own
+configured forwards.
+
 ## npm updates
 
 When `~/.local/bin/npm` is the standard symlink to the same prefix's

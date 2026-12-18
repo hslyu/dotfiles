@@ -5,6 +5,32 @@ import re
 import shutil
 import sys
 
+
+def patch_build_profile(change):
+    # Keep release optimizations across the full rendering and input path.
+    # Avoid cross-crate LTO's link-time memory cost on shared hosts.
+    change('../../Cargo.toml', '[profile.release]', """[profile.inline-release]
+inherits = "release"
+opt-level = 3
+lto = false
+codegen-units = 16
+debug = "none"
+strip = "symbols"
+
+[profile.release]""")
+
+
+def patch_ssh_sidebar(root, change):
+    # Older Codex releases have no animated sidebar. For supported layouts
+    # keep the upstream preference locally and skip intermediate widths on SSH.
+    sidebar = 'app/sidebar.rs'
+    if not (root / sidebar).is_file() or not (root / 'app/pane_motion.rs').is_file():
+        return
+    change(sidebar, 'let animate = allowed\n        && area.width >= side_pane::MIN_SPLIT_WIDTH',
+           'let animate = allowed\n        && !crate::terminal_capabilities::is_ssh_session()'
+           '\n        && area.width >= side_pane::MIN_SPLIT_WIDTH')
+
+
 def apply(root):
     root=Path(root)/'codex-rs/tui/src'
     edits={}
@@ -12,12 +38,9 @@ def apply(root):
         text = edits[name] if name in edits else (root / name).read_text()
         if text.count(old)!=1: raise RuntimeError(f'Incompatible Codex source: {name}: {old[:70]!r}')
         edits[name]=text.replace(old,new,1)
-    # dev-small keeps large async futures unoptimized; task attachment can
-    # exceed the release-sized main-thread stack before the first await.
-    if '.stack_size(if cfg!(debug_assertions)' not in (root/'../../arg0/src/lib.rs').read_text():
-        change('../../arg0/src/lib.rs', '        .name("codex-main".to_string())\n        .stack_size(THREAD_STACK_SIZE_BYTES)', '        .name("codex-main".to_string())\n        // Unoptimized async TUI futures need extra stack while attaching to a\n        // saved task. Keep the release budget and worker stacks unchanged.\n        .stack_size(if cfg!(debug_assertions) {\n            THREAD_STACK_SIZE_BYTES * 4\n        } else {\n            THREAD_STACK_SIZE_BYTES\n        })')
     change('../../Cargo.toml','members = [','members = [\n    "inline-raster",')
-    change('../../Cargo.toml','[profile.dev-small]','[profile.dev-small.package.codex-inline-raster]\nopt-level = 3\n\n[profile.dev-small.package.image]\nopt-level = 3\n\n[profile.dev-small.package.zune-jpeg]\nopt-level = 3\n\n[profile.dev-small.package.zune-core]\nopt-level = 3\n\n[profile.dev-small]')
+    patch_build_profile(change)
+    patch_ssh_sidebar(root, change)
     change('../Cargo.toml','[dependencies]','[dependencies]\ncodex-inline-raster = { path = "../inline-raster" }')
     change('lib.rs','mod custom_terminal;','mod inline_raster;\nmod inline_media;\nmod frame_output;\nmod custom_terminal;')
     change('tui.rs','pub type Terminal = CustomTerminal<CrosstermBackend<Stdout>>;',

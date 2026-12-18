@@ -18,6 +18,7 @@ CACHE=Path(os.environ.get('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'codex-in
 PATCH_FILES=('patch.py','frame_output.rs','inline_media.rs','inline_kitty.rs','inline_raster.rs',
              'raster.Cargo.toml','render.py','sidebar_pdf.rs','ropen.rs')
 HOST_BINARY='codex-code-mode-host'
+BUILD_PROFILE='inline-release'
 
 
 def run(args, **kwargs):
@@ -26,6 +27,7 @@ def run(args, **kwargs):
 
 def fingerprint(files=None):
     digest=hashlib.sha256()
+    digest.update(f'profile={BUILD_PROFILE}\0'.encode())
     for name in PATCH_FILES:
         digest.update(name.encode());digest.update((HERE/name).read_bytes() if files is None else files[name])
     return digest.hexdigest()[:16]
@@ -169,9 +171,9 @@ def build(version, revision, files):
                 run([sys.executable,str(snapshot/'patch.py'),str(source)],stdout=log,stderr=log)
             rust=toolchain(source,log)
             env=dict(os.environ,CARGO_TARGET_DIR=str(CACHE/'target'))
-            run(['cargo','+'+rust,'build','--profile','dev-small','-p','codex-cli','--bin','codex',
+            run(['cargo','+'+rust,'build','--profile',BUILD_PROFILE,'-p','codex-cli','--bin','codex',
                  '-j',str(min(os.cpu_count() or 2,12))],cwd=source/'codex-rs',env=env,stdout=log,stderr=log)
-            return CACHE/'target/dev-small/codex'
+            return CACHE/'target'/BUILD_PROFILE/'codex'
     except Exception as error:
         raise RuntimeError(f'Patch/build failed; installed npm CLI is intact. See {logfile}') from error
 
