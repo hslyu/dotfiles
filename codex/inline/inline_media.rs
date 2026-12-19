@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 #[path = "inline_kitty.rs"]
 mod kitty;
-pub(crate) use kitty::{filter_probe, set_wake};
+pub(crate) use kitty::{filter_probe, set_wake, take_recheck};
 
 static OBSERVER: OnceLock<GeometryObserver> = OnceLock::new();
 
@@ -43,8 +43,9 @@ enum Source {
     Pixels([u32; 4]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PlacementKind {
+    Draft(Arc<[u8]>),
     Transcript,
     Viewport,
     Fragment,
@@ -63,15 +64,65 @@ impl Placement {
         self.area
     }
 
+    // Run on Codex's thumbnail worker. Draft pixels never enter the on-disk cache.
+    pub(crate) fn draft(image: crate::transcript_image::TranscriptImage) -> Option<Self> {
+        let area = Rect::new(0, 0, image.columns, image.rows);
+        let pixels = image::DynamicImage::ImageRgba8(image.pixels).into_rgb8();
+        if image.protocol == crate::pets::ImageProtocol::Sixel {
+            return Self::draft_sixel(
+                area,
+                &pixels,
+                [image.cell_width as u16, image.cell_height as u16],
+            );
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png).ok()?;
+        Some(Self::draft_packet(
+            area,
+            Source::Pixels([0, 0, pixels.width(), pixels.height()]),
+            png.into_inner(),
+        ))
+    }
+
+    fn draft_sixel(area: Rect, pixels: &image::RgbImage, cell: CellSize) -> Option<Self> {
+        let packet = Raster::new(pixels, cell).slice(0, 0, area.width, area.height, true)?;
+        Some(Self::draft_packet(
+            area,
+            Source::Cells { left: 0, top: 0 },
+            packet,
+        ))
+    }
+
+    fn draft_packet(area: Rect, source: Source, packet: Vec<u8>) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            key: format!("draft-{:x}", Sha256::digest(&packet)),
+            area,
+            source,
+            kind: PlacementKind::Draft(packet.into()),
+        }
+    }
+
+    pub(crate) fn at(mut self, area: Rect) -> Self {
+        self.area = area;
+        self
+    }
+
     fn can_replace(&self, next: &Self) -> bool {
         if self.kind == PlacementKind::Transcript || next.kind == PlacementKind::Transcript {
-            return false;
+            // For a stable image ID and slot, Kitty moves or crops the existing
+            // placement. At fixed coordinates a selection can swap the raster
+            // before retiring the old one. Neither needs a blank frame.
+            return self.kind == next.kind && (self.key == next.key || self.area == next.area);
         }
         self.area == next.area
             || (self.kind == PlacementKind::Viewport
                 && next.kind == PlacementKind::Viewport
                 && self.key == next.key
-                && matches!((self.source, next.source), (Source::Pixels(_), Source::Pixels(_))))
+                && matches!(
+                    (self.source, next.source),
+                    (Source::Pixels(_), Source::Pixels(_))
+                ))
     }
 
     fn fragment(&self, area: Rect) -> Self {
@@ -135,7 +186,11 @@ fn helper() -> Option<std::ffi::OsString> {
 
 // Layouts can outlive the raster cache. Keep TeX in this process only, keyed
 // by the renderer identity (including delimiters), never in the terminal grid.
-static MATH_SOURCE: OnceLock<Mutex<HashMap<String, Box<str>>>> = OnceLock::new();
+struct MathSource {
+    latex: Box<str>,
+    selected_key: Option<String>,
+}
+static MATH_SOURCE: OnceLock<Mutex<HashMap<String, MathSource>>> = OnceLock::new();
 
 fn math_marker() -> &'static regex_lite::Regex {
     static RE: OnceLock<regex_lite::Regex> = OnceLock::new();
@@ -191,7 +246,7 @@ pub(crate) fn copy_math(text: String) -> String {
         let gap = &text[cursor..marker.start()];
         if previous != Some((key, row)) || !gap.trim().is_empty() {
             out.push_str(gap);
-            out.push_str(source);
+            out.push_str(&source.latex);
         }
         previous = Some((key, row + 1));
         cursor = marker.end();
@@ -244,27 +299,26 @@ pub(crate) fn render(
             if kind != "display_math" {
                 return None;
             }
-            let mut child = Command::new("python3")
-                .arg(helper)
-                .arg("prepare")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            child.stdin.take()?.write_all(request.as_bytes()).ok()?;
-            let output = child.wait_with_output().ok()?;
-            if !output.status.success() {
-                return None;
+            let png_meta = run_renderer(&helper, "prepare", &request)?;
+            #[derive(serde::Deserialize)]
+            struct MathRender {
+                #[serde(flatten)]
+                media: Media,
+                selected_key: Option<String>,
             }
-            let media = serde_json::from_slice::<Media>(&output.stdout).ok()?;
-            // Register once per cache miss, never lock the source map on redraw.
+            let MathRender {
+                media,
+                selected_key,
+            } = serde_json::from_slice(&png_meta).ok()?;
             MATH_SOURCE
                 .get_or_init(Default::default)
                 .lock()
                 .ok()?
                 .entry(media.key.clone())
-                .or_insert_with(|| Box::from(source));
+                .or_insert_with(|| MathSource {
+                    latex: Box::from(source),
+                    selected_key,
+                });
             Some(media)
         })
         .as_ref()?;
@@ -297,6 +351,9 @@ pub(crate) fn clip_viewports(viewports: &mut Vec<Placement>, overlay: Rect) {
             viewports.push(view);
             continue;
         }
+        if matches!(view.kind, PlacementKind::Draft(_)) {
+            continue; // A popup owns input. Never paint a full tile across it.
+        }
         // Each fragment keeps the source pixels at its original screen position.
         let visible = [
             Rect::new(area.x, area.y, area.width, covered.y - area.y),
@@ -324,10 +381,17 @@ pub(crate) fn clip_viewports(viewports: &mut Vec<Placement>, overlay: Rect) {
 }
 
 pub(crate) fn media_markers(media: &Media) -> String {
-    (0..media.rows)
-        .map(|row| format!("\u{e000}{}:{row:02}:{}\u{e001}", media.key, media.cols))
-        .collect::<Vec<_>>()
-        .join("\n")
+    use std::fmt::Write as _;
+    // Two three-byte delimiters, the ASCII payload and a line break.
+    let mut out = String::with_capacity(usize::from(media.rows) * (media.key.len() + 14));
+    for row in 0..media.rows {
+        if row != 0 {
+            out.push('\n');
+        }
+        write!(out, "\u{e000}{}:{row:02}:{}\u{e001}", media.key, media.cols)
+            .expect("write marker to String");
+    }
+    out
 }
 
 pub(crate) fn prepare(buffer: &mut Buffer) -> Vec<Placement> {
@@ -351,7 +415,135 @@ pub(crate) fn append_image_lines(
         );
     }
 }
+/// Each source owns its worker. Replacing the source drops the old receiver,
+/// so late replies cannot overwrite a newer draft or resize the editor.
+#[derive(Default)]
+pub(crate) struct FormulaPreview {
+    source: Option<Arc<str>>,
+    worker: std::cell::RefCell<crate::transcript_image::background::ImageLoader<FormulaTile>>,
+    ready: Option<FormulaTile>,
+}
+
+struct FormulaTile {
+    cols: u16,
+    placement: Option<Placement>,
+}
+
+impl FormulaPreview {
+    // Poll once before layout. Measurement and painting must agree on height.
+    pub(crate) fn update(&mut self, source: Option<&str>) {
+        if self.source.as_deref() != source {
+            *self = Self {
+                source: source.map(Arc::from),
+                ..Self::default()
+            };
+        } else if let Some(tile) = self.worker.get_mut().poll() {
+            self.ready = Some(tile);
+        }
+    }
+
+    pub(crate) fn tile(&self, width: u16) -> Option<&Placement> {
+        self.ready
+            .as_ref()
+            .filter(|tile| tile.cols == width.min(240))?
+            .placement
+            .as_ref()
+    }
+
+    pub(crate) fn request(
+        &self,
+        width: u16,
+        cell: (u32, u32),
+        protocol: crate::pets::ImageProtocol,
+        frames: &crate::tui::FrameRequester,
+    ) {
+        let Some(source) = &self.source else { return };
+        let cols = width.min(240);
+        if cols < 8 || self.ready.as_ref().is_some_and(|tile| tile.cols == cols) {
+            return;
+        }
+        let mut worker = self.worker.borrow_mut();
+        if worker.is_loading() {
+            return;
+        }
+        let source = Arc::clone(source);
+        let cell = [cell.0 as u16, cell.1 as u16];
+        // ImageLoader checks for a dropped receiver before running TeX.
+        worker.start(
+            frames,
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                true
+            },
+            move || FormulaTile {
+                cols,
+                placement: draft_math(&source, cols, cell, protocol),
+            },
+        );
+    }
+}
+
+fn run_renderer(helper: &std::ffi::OsStr, mode: &str, request: &str) -> Option<Vec<u8>> {
+    let mut child = Command::new("python3")
+        .arg(helper)
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let sent = child.stdin.take()?.write_all(request.as_bytes());
+    let output = child.wait_with_output().ok()?;
+    sent.ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn draft_math(
+    source: &str,
+    cols: u16,
+    cell: CellSize,
+    protocol: crate::pets::ImageProtocol,
+) -> Option<Placement> {
+    let request = serde_json::json!({"source":source, "cols":cols, "cell":cell});
+    let png = run_renderer(&helper()?, "draft", &request.to_string())?;
+    // Kitty accepts the helper's PNG directly. Only SIXEL needs decoded pixels.
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(&png), image::ImageFormat::Png);
+    let (w, h) = reader.into_dimensions().ok()?;
+    let [cw, ch] = cell.map(u32::from);
+    if w == 0 || h == 0 || w > cw * u32::from(cols) || h > ch * 6 || w % cw != 0 || h % ch != 0 {
+        return None;
+    }
+    let area = Rect::new(0, 0, (w / cw) as u16, (h / ch) as u16);
+    if protocol == crate::pets::ImageProtocol::Sixel {
+        let rgb = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .ok()?
+            .into_rgb8();
+        Placement::draft_sixel(area, &rgb, cell)
+    } else {
+        Some(Placement::draft_packet(
+            area,
+            Source::Pixels([0, 0, w, h]),
+            png,
+        ))
+    }
+}
+
+fn selection_cell(cell: &ratatui::buffer::Cell, style: ratatui::style::Style) -> bool {
+    use ratatui::style::{Color, Modifier};
+    cell.modifier.contains(Modifier::REVERSED)
+        || (style
+            .bg
+            .is_some_and(|bg| bg != Color::Reset && cell.bg == bg)
+            && style.fg == Some(cell.fg)
+            && cell.modifier.contains(style.add_modifier))
+}
+
 fn scan(buffer: &mut Buffer) -> Vec<Placement> {
+    scan_with_style(buffer, crate::style::selection_style())
+}
+
+fn scan_with_style(buffer: &mut Buffer, selection: ratatui::style::Style) -> Vec<Placement> {
     let area = buffer.area;
     let mut result: Vec<Placement> = Vec::new();
     if area.is_empty() {
@@ -360,6 +552,7 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
     // Ratatui already reserves continuation cells for wide glyphs. Measuring
     // concatenated symbols counts those cells twice, shifting the next pane.
     let mut marker = String::new();
+    let mut selected = Vec::new();
     for (offset, row) in buffer
         .content
         .chunks_exact_mut(usize::from(area.width))
@@ -385,6 +578,7 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
                 continue;
             }
             marker.clear();
+            marker.reserve(len);
             for cell in &row[cursor..cursor + len] {
                 let symbol = cell.symbol();
                 if symbol.len() != 1 || !symbol.is_ascii() {
@@ -409,11 +603,23 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
             }
             let x = area.x + start as u16;
             let width = cols.min(area.right() - x);
-            cursor = start + (len + 2).max(usize::from(width));
+            // Mouse drags reverse glyphs. Themed block selection paints a fill.
+            let marker_end = start + len + 2;
+            let highlighted = row[start..marker_end]
+                .iter()
+                .any(|c| selection_cell(c, selection));
+            if highlighted
+                && row
+                    .get(marker_end)
+                    .is_some_and(|c| c.symbol() == " " && selection_cell(c, selection))
+            {
+                row[marker_end].reset();
+            }
+            cursor = marker_end.max(start + usize::from(width));
             for cell in &mut row[start..cursor] {
                 cell.reset();
             }
-            if let Some(previous) = result.iter_mut().rev().find(|previous| {
+            let index = if let Some(index) = result.iter().rposition(|previous| {
                 previous.area.x == x
                     && previous.area.bottom() == y
                     && previous.area.width == width
@@ -423,7 +629,8 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
                         Source::Cells { left: 0, top: first } if first + previous.area.height == top
                     )
             }) {
-                previous.area.height += 1;
+                result[index].area.height += 1;
+                index
             } else {
                 result.push(Placement {
                     key: key.to_owned(),
@@ -431,6 +638,25 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
                     source: Source::Cells { left: 0, top },
                     kind: PlacementKind::Transcript,
                 });
+                result.len() - 1
+            };
+            if highlighted && selected.last() != Some(&index) {
+                selected.push(index);
+            }
+        }
+    }
+    // One selected row copies the entire formula. Switch only that
+    // occurrence after merging all visible rows, preserving the copy key.
+    if !selected.is_empty()
+        && let Some(sources) = MATH_SOURCE.get().and_then(|m| m.lock().ok())
+    {
+        for index in selected {
+            let placement = &mut result[index];
+            if let Some(key) = sources
+                .get(&placement.key)
+                .and_then(|m| m.selected_key.as_ref())
+            {
+                placement.key.clone_from(key);
             }
         }
     }
@@ -440,6 +666,106 @@ fn scan(buffer: &mut Buffer) -> Vec<Placement> {
 #[cfg(test)]
 mod viewport_tests {
     use super::*;
+
+    #[test]
+    fn draft_math_follows_cursor_and_skips_code_and_incomplete_input() {
+        use crate::markdown_render::FormulaIndex;
+        fn draft_formula(text: &str, cursor: usize) -> Option<&str> {
+            FormulaIndex::default().nearest(text, 1, cursor)
+        }
+        let mut index = FormulaIndex::default();
+        assert_eq!(index.nearest("$a$ and $b$", 1, 1), Some("a"));
+        assert_eq!(index.nearest("$a$ and $b$", 1, 9), Some("b"));
+        assert_eq!(index.nearest("abc", 2, 2), None);
+        let text = r"첫 $x^2$ 다음 \[\frac{a}{b}\] 확인";
+        assert_eq!(draft_formula(text, 5), Some("x^2"));
+        assert_eq!(draft_formula(text, text.len()), Some(r"\frac{a}{b}"));
+        assert_eq!(draft_formula("$$\nx_i\n$$", 2), Some("\nx_i\n"));
+        assert_eq!(draft_formula(r"\(a+b\)", 4), Some("a+b"));
+        for input in [
+            r"\[x",
+            "$$x$",
+            "cost $4 and $7",
+            r"\$x\$",
+            "$x",
+            r"$$  $$",
+            "~~~\n$$x$$\n~~~",
+            "code \x60$$x$$\x60",
+            "[link $x$](doc)",
+        ] {
+            assert_eq!(draft_formula(input, input.len()), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn theme_and_reverse_drag_change_only_the_selected_instance() {
+        use ratatui::style::{Color, Modifier, Style};
+        let key = "8499deeceeaa4323";
+        let selected = "abcdef0123456789";
+        MATH_SOURCE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(
+                key.into(),
+                MathSource {
+                    latex: "$$x$$".into(),
+                    selected_key: Some(selected.into()),
+                },
+            );
+        let media = Media {
+            key: key.into(),
+            cols: 8,
+            rows: 3,
+            cell: [8, 16],
+        };
+        let themed = Style::default()
+            .bg(Color::Indexed(39))
+            .fg(Color::Black)
+            .add_modifier(Modifier::BOLD);
+        for style in [
+            themed,
+            Style::default().add_modifier(Modifier::REVERSED),
+            Style::default(),
+        ] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 60, 3));
+            for (y, marker) in media_markers(&media).lines().enumerate() {
+                for x in [0, 30] {
+                    buf.set_string(x, y as u16, marker, Style::default());
+                }
+            }
+            buf[(31, 1)].set_style(style);
+            let tiles = scan_with_style(&mut buf, themed);
+            assert_eq!(tiles.len(), 2);
+            assert_eq!(tiles[0].key, key);
+            assert_eq!(
+                tiles[1].key,
+                if style == Style::default() {
+                    key
+                } else {
+                    selected
+                }
+            );
+            assert_eq!(tiles[1].area.height, 3);
+        }
+    }
+
+    #[test]
+    fn draft_wraps_only_real_image_references_and_keeps_submitted_bytes() {
+        use crate::bottom_pane::TextArea;
+        let mut area = TextArea::new();
+        let text = "[Image #1] [Image #2] 한글";
+        area.insert_str(text);
+        assert_eq!(area.desired_height(60), 1);
+        area.add_element_range(0..10).unwrap();
+        area.add_element_range(11..21).unwrap();
+        assert_eq!(area.desired_height(60), 2);
+        assert_eq!(area.cursor_pos(Rect::new(0, 0, 60, 5)), Some((4, 1)));
+        assert_eq!(area.text(), text);
+        area.remove_element_range(0..10);
+        area.remove_element_range(11..21);
+        assert_eq!(area.desired_height(60), 1);
+    }
 
     #[test]
     fn partial_and_repeated_formula_selections_preserve_source() {
@@ -454,7 +780,13 @@ mod viewport_tests {
             .get_or_init(Default::default)
             .lock()
             .unwrap()
-            .insert(media.key.clone(), Box::from(source));
+            .insert(
+                media.key.clone(),
+                MathSource {
+                    latex: Box::from(source),
+                    selected_key: Some("abcdabcdef123456".into()),
+                },
+            );
         let markers = media_markers(&media);
         let middle = markers.lines().nth(1).unwrap();
         assert_eq!(math_hit(middle, 40), Some(0..middle.len()));
@@ -478,7 +810,12 @@ mod viewport_tests {
             rows: 2,
             cell: [22, 48],
         };
-        buffer.set_string(0, 0, "직접비교한결과는아닙니다", ratatui::style::Style::default());
+        buffer.set_string(
+            0,
+            0,
+            "직접비교한결과는아닙니다",
+            ratatui::style::Style::default(),
+        );
         for (y, line) in media_markers(&media).lines().enumerate() {
             buffer.set_string(100, y as u16, line, ratatui::style::Style::default());
             buffer[(147, y as u16)].set_symbol("|");
@@ -545,6 +882,7 @@ mod viewport_tests {
 pub(crate) struct Geometry {
     cell: Option<CellSize>,
     tmux: bool,
+    awaiting_identity: bool,
     kitty: Option<kitty::Context>,
 }
 
@@ -563,6 +901,7 @@ impl GeometryObserver {
     fn new() -> Self {
         let initial = tmux_geometry().unwrap_or(Geometry {
             cell: environment_cell(),
+            awaiting_identity: false,
             tmux: true,
             kitty: None,
         });
@@ -576,6 +915,7 @@ impl GeometryObserver {
         let _ = std::thread::Builder::new()
             .name("inline-cell-size".into())
             .spawn(move || {
+                let mut waiting_since = None;
                 loop {
                     // Focus events coalesce and refresh immediately. The timeout
                     // recovers from native tmux redraws and missed focus events.
@@ -585,21 +925,33 @@ impl GeometryObserver {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .requested;
-                    let next = tmux_geometry().unwrap_or(Geometry {
+                    let mut next = tmux_geometry().unwrap_or(Geometry {
                         cell: None,
                         tmux: true,
+                        awaiting_identity: false,
                         kitty: None,
                     });
+                    // tmux can report SIXEL before its terminal identity reply.
+                    // Keep layout and text live, but avoid installing a transient
+                    // native image layer. Unknown terminals still get a fallback.
+                    if next.awaiting_identity {
+                        let start = waiting_since.get_or_insert_with(std::time::Instant::now);
+                        next.awaiting_identity = start.elapsed() < std::time::Duration::from_secs(1);
+                    } else {
+                        waiting_since = None;
+                    }
                     let mut state = background.lock().unwrap_or_else(|e| e.into_inner());
                     if request != state.requested {
                         continue;
                     }
                     kitty::invalidate_changed_client(next.kitty);
+                    let changed = state.geometry != next;
                     state.geometry = next;
                     state.ready = request;
                     drop(state);
                     if ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-                        kitty::tick();
+                        kitty::schedule_recheck(next.kitty);
+                        kitty::tick(changed);
                     }
                 }
             });
@@ -704,6 +1056,7 @@ fn tmux_geometry() -> Option<Geometry> {
     Some(Geometry {
         cell: ((native || kitty.is_some()) && inline_raster::valid_cell(cell)).then_some(cell),
         tmux: true,
+        awaiting_identity: parts[4].is_empty() && parts[5] == "1",
         kitty,
     })
 }
@@ -727,6 +1080,7 @@ pub(crate) fn geometry() -> Geometry {
     Geometry {
         cell,
         tmux,
+        awaiting_identity: false,
         kitty: None,
     }
 }
@@ -805,6 +1159,9 @@ impl Painter {
         let Source::Cells { left, top } = p.source else {
             return None;
         };
+        if let PlacementKind::Draft(bytes) = &p.kind {
+            return Some(Arc::clone(bytes));
+        }
         let cells = Rect::new(left, top, p.area.width, p.area.height);
         let key = PacketKey {
             media: p.key.clone(),
@@ -889,7 +1246,7 @@ pub(crate) fn prepare_paint(
     let Some(geometry) = geometry else {
         return PreparedPaint::Native(Vec::new());
     };
-    if helper().is_none() {
+    if geometry.awaiting_identity || helper().is_none() {
         return PreparedPaint::Native(Vec::new());
     }
     let mut painter = PAINTER
@@ -911,9 +1268,12 @@ pub(crate) fn rows_changed(before: &Buffer, after: &Buffer, media: &[Placement])
     if before.area != after.area {
         return true;
     }
-    media
-        .iter()
-        .any(|placement| placement.area.positions().any(|pos| before[pos] != after[pos]))
+    media.iter().any(|placement| {
+        placement
+            .area
+            .positions()
+            .any(|pos| before[pos] != after[pos])
+    })
 }
 // Clear only old pixels outside the next successfully prepared image areas.
 // New SIXEL is sent first, so tmux already owns the replacement when these

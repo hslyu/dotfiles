@@ -31,9 +31,14 @@ impl<W: Write> FrameWriter<W> {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.depth -= 1;
         if state.depth == 0 {
-            let pending = std::mem::take(&mut state.pending);
-            state.writer.write_all(&pending)?;
-            state.writer.flush()?;
+            let State { writer, pending, .. } = &mut *state;
+            let result = writer.write_all(pending);
+            pending.clear();
+            if pending.capacity() > 128 * 1024 {
+                *pending = Vec::new();
+            }
+            result?;
+            writer.flush()?;
         }
         Ok(())
     }

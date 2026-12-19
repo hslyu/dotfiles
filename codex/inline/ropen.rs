@@ -157,3 +157,71 @@ impl App {
         });
     }
 }
+
+// Keep large file transfers off the UI thread. The destination is the original
+// composer only; never redirect a late attachment into another conversation.
+impl App {
+    pub(crate) fn is_mac_drop(text: &str) -> bool {
+        (text.starts_with("/Users/")
+            || text.starts_with("/var/folders/")
+            || text.starts_with("/private/var/folders/")
+            || text.starts_with("/Volumes/"))
+            && text.len() <= 65536
+            && !text.chars().any(char::is_control)
+            && std::env::var_os("SSH_CONNECTION").is_some()
+    }
+
+    pub(super) fn paste_or_drop(&mut self, tui: &mut tui::Tui, text: String) {
+        if !Self::is_mac_drop(&text) || self.chat_widget.clipboard_paste_target(None).is_none() {
+            self.chat_widget.handle_paste(text);
+            return;
+        }
+        let Some(home) = std::env::var_os("HOME") else {
+            self.chat_widget.handle_paste(text);
+            return;
+        };
+        let helper = std::path::PathBuf::from(home).join(".local/bin/rdrop");
+        let thread = self.current_displayed_thread_id();
+        let tx = self.app_event_tx.clone();
+        tui.rdrop_pending += 1;
+        tokio::spawn(async move {
+            let result = tokio::process::Command::new(helper)
+                .args(["--codex", &text])
+                .output()
+                .await;
+            tx.send(AppEvent::Rdrop(thread, text, result));
+        });
+    }
+
+    pub(super) fn finish_drop(
+        &mut self,
+        thread: Option<ThreadId>,
+        text: String,
+        result: std::io::Result<std::process::Output>,
+    ) {
+        if thread != self.current_displayed_thread_id()
+            || self.chat_widget.clipboard_paste_target(None).is_none()
+            || self.overlay_owns_input()
+            || self.reconnect.offline
+        {
+            self.chat_widget
+                .add_warning_message("File drop target changed. Drop again to attach.".into());
+            return;
+        }
+        match result {
+            Ok(out) if out.status.success() => {
+                for path in String::from_utf8_lossy(&out.stdout).lines() {
+                    self.chat_widget.handle_drop(path);
+                }
+            }
+            Ok(out) if out.status.code() == Some(2) => self.chat_widget.handle_paste(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.chat_widget.handle_paste(text)
+            }
+            _ => {
+                self.chat_widget
+                    .add_error_message("Could not receive the dropped file from Mac.".into());
+            }
+        }
+    }
+}

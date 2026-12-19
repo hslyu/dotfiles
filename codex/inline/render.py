@@ -39,6 +39,13 @@ def tmux_geometry():
     return None
 
 MEDIA_SCALE = 0.7
+# Background and ink for display math, based on wezterm/wezterm.lua.
+MATH_THEMES = {
+    'terminal': ('#282c34', '#ffffff'),
+    'mint': ('#282c34', '#70c0b1'),
+    'gold': ('#282c34', '#f0c674'),
+    'lavender': ('#332f40', '#e1c7f5'),
+}
 TEMPLATE = r'''\documentclass[journal]{IEEEtran}
 \usepackage{amsmath,amssymb}
 \usepackage[active,tightpage]{preview}
@@ -60,10 +67,31 @@ def pillow():
     Image.MAX_IMAGE_PIXELS = 16_000_000
     return Image
 
-def prepare(kind, source, cols, cwd):
-    cell = tmux_geometry() if os.environ.get('TMUX') else CELL
+def cached_media(key, kind):
+    # Both files must survive cache eviction for a drag to work.
+    directory = CACHE/key
+    try:
+        hit = json.loads((directory/'media.json').read_text())
+        if not isinstance(hit, dict) or hit.get('key') != key or not (directory/'image.png').is_file():
+            return None
+        if kind != 'image':
+            selected = hashlib.sha256(f'selected:{key}'.encode()).hexdigest()[:16]
+            if hit.get('selected_key') != selected:
+                return None
+            if not all((CACHE/selected/name).is_file() for name in ('image.png', 'media.json')):
+                return None
+        return hit
+    except (OSError, ValueError):
+        return None
+
+
+def prepare(kind, source, cols, cwd, *, draft_cell=None):
+    draft = draft_cell is not None
+    if draft and (kind != 'math' or not valid_cell(draft_cell)):
+        raise ValueError('Invalid formula preview')
+    cell = draft_cell if draft else (tmux_geometry() if os.environ.get('TMUX') else CELL)
     if cell is None: raise ValueError('Native tmux Sixel support and valid cell dimensions are required')
-    cols = max(24, min(cols, 240))
+    cols = max(1 if draft else 24, min(cols, 240))
     # Hash the complete display so $$x$$ and \[x\] keep distinct copy text.
     identity = source
     if kind == 'display_math':
@@ -90,19 +118,26 @@ def prepare(kind, source, cols, cwd):
     else:
         if re.search(r'\\(?:input|include|write|read|openin|openout|catcode|csname|def|let|loop|special|usepackage|documentclass|pdf\w*)\b',source):
             raise ValueError('Only mathematical LaTeX is supported')
-    key=hashlib.sha256(f'v3:{kind}:{cols}:{cell}:{MEDIA_SCALE}:{identity}'.encode()).hexdigest()[:16]
-    directory=CACHE/key
-    metadata=directory/'media.json'
-    if metadata.exists(): return json.loads(metadata.read_text())
+        theme = os.environ.get('CODEX_INLINE_MATH_THEME', '').strip().lower()
+        background, ink = MATH_THEMES.get(theme, MATH_THEMES['gold'])
+        if not draft:
+            selection = ('#f8f8f2', '#282a36')
+            identity = f'{background}:{ink}:{selection}:{identity}'
+    if not draft:
+        key = hashlib.sha256(f'v3:{kind}:{cols}:{cell}:{MEDIA_SCALE}:{identity}'.encode()).hexdigest()[:16]
+        hit = cached_media(key, kind)
+        if hit is not None:
+            return hit
     Image = pillow()
-    directory.mkdir(parents=True,exist_ok=True)
     if kind in ('math', 'display_math'):
         with tempfile.TemporaryDirectory(prefix='codex-math-') as temporary:
             work=Path(temporary)
             (work/'math.tex').write_text(TEMPLATE % source)
             run(['pdflatex','-no-shell-escape','-interaction=nonstopmode','-halt-on-error','math.tex'],cwd=work,env=dict(os.environ,openin_any='p',openout_any='p'))
             run(['pdftoppm','-singlefile','-r',str(round(180*cell[1]/16*MEDIA_SCALE)),'-png','math.pdf','math'],cwd=work)
-            with Image.open(work/'math.png') as original: image=original.convert('RGB')
+            from PIL import ImageOps
+            with Image.open(work/'math.png') as original:
+                image = original.convert('L')
     else:
         from PIL import ImageOps
         with Image.open(path) as original:
@@ -111,16 +146,33 @@ def prepare(kind, source, cols, cwd):
             white.alpha_composite(image)
             image=white.convert('RGB')
         image.thumbnail((max(1,round(image.width*MEDIA_SCALE)),max(1,round(image.height*MEDIA_SCALE))),getattr(Image, 'Resampling', Image).LANCZOS)
-    image.thumbnail((cols*cell[0],30*cell[1]),getattr(Image, 'Resampling', Image).LANCZOS)
+    image.thumbnail((cols*cell[0],(6 if draft else 30)*cell[1]),getattr(Image, 'Resampling', Image).LANCZOS)
     actual_cols=max(1,math.ceil(image.width/cell[0]))
     rows=max(1,math.ceil(image.height/cell[1]))
-    canvas=Image.new('RGB',(actual_cols*cell[0],rows*cell[1]),'white')
-    canvas.paste(image,(0,(canvas.height-image.height)//2))
-    canvas.save(directory/'image.png')
-    result=dict(key=key,cols=actual_cols,rows=rows,cell=list(cell))
-    temporary_meta=directory/f'media.{os.getpid()}.json'
-    temporary_meta.write_text(json.dumps(result));temporary_meta.replace(metadata)
+    canvas = Image.new(image.mode, (actual_cols*cell[0], rows*cell[1]), 'white')
+    canvas.paste(image, (0, (canvas.height-image.height)//2))
+    if draft:
+        return ImageOps.colorize(canvas, black=ink, white=background)
+    result = dict(key=key, cols=actual_cols, rows=rows, cell=list(cell))
+    if kind != 'image':
+        # Both painters can swap cached images during a drag without running TeX.
+        selected_key = hashlib.sha256(f'selected:{key}'.encode()).hexdigest()[:16]
+        selected = ImageOps.colorize(canvas, black=selection[1], white=selection[0])
+        save_media(selected, dict(result, key=selected_key))
+        result['selected_key'] = selected_key
+        canvas = ImageOps.colorize(canvas, black=ink, white=background)
+    save_media(canvas, result)
     return result
+
+def save_media(canvas, result):
+    directory = CACHE/result['key']
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = directory/f'image.{os.getpid()}.png'
+    canvas.save(temporary)
+    temporary.replace(directory/'image.png')
+    temporary_meta = directory/f'media.{os.getpid()}.json'
+    temporary_meta.write_text(json.dumps(result))
+    temporary_meta.replace(directory/'media.json')
 
 def encode_sixel(image):
     # Emit the exact raster dimensions; terminal cell estimates in external
@@ -194,11 +246,15 @@ def paint(key,top,rows,tmux,cols=None):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('mode',choices=['prepare','paint','geometry'])
+    parser.add_argument('mode',choices=['prepare','paint','geometry','draft'])
     parser.add_argument('--key');parser.add_argument('--top',type=int,default=0);parser.add_argument('--rows',type=int,default=1)
     parser.add_argument('--cols',type=int)
     args=parser.parse_args()
-    if args.mode=='prepare':
+    if args.mode=='draft':
+        req = json.load(sys.stdin)
+        preview = prepare('math', req['source'], req['cols'], '.', draft_cell=req['cell'])
+        preview.save(sys.stdout.buffer, format='PNG')
+    elif args.mode=='prepare':
         req=json.load(sys.stdin)
         print(json.dumps(prepare(req['kind'],req['source'],req['cols'],req['cwd'])))
     elif args.mode=='geometry': print(json.dumps(tmux_geometry() if os.environ.get('TMUX') else CELL))

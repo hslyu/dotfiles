@@ -541,7 +541,7 @@ impl Raster {
         Some(Self::new(&image, cell))
     }
 
-    fn new(image: &RgbImage, cell: CellSize) -> Self {
+    pub fn new(image: &RgbImage, cell: CellSize) -> Self {
         let (palette, indices) = indexed(image);
         Self {
             width: image.width() as usize,

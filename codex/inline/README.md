@@ -170,12 +170,35 @@ failure and log location. The native CLI remains usable. After updating the
 patch, run `codex-update --no-upgrade` again. For an npm installation outside
 the managed prefix, use `codex-update` for upgrades.
 
+## Display math colors
+
+The default `gold` preset uses gold text on the WezTerm background.
+Run `CODEX_INLINE_MATH_THEME=terminal codex` to match both colors in
+`wezterm/wezterm.lua`. The `mint` preset keeps the terminal background,
+while `lavender` adds a tinted background. Unrecognized values fall back
+to `gold`. Each palette has its own math cache.
+
 ## Copying display math
 
 Drag across any part of a rendered formula in the transcript to copy the
 original LaTeX, including its `$$…$$` or `\[…\]` delimiters. Selecting several
-rows of one formula copies it once. Use the ordinary Codex selection gesture.
+rows of one formula copies it once. The entire visible formula switches to
+dark text on a light background until the selection clears. Use the ordinary
+Codex selection gesture.
 A selection made directly by the terminal or tmux cannot access the source.
+
+## Composer math preview
+
+In the local chat composer, enter or paste a complete expression using
+`$…$`, `$$…$$`, `\(…\)` or `\[…\]`. The expression nearest the cursor
+appears above the editable source in the transcript math palette. Moving
+the cursor between formulas changes the preview. The submitted message
+retains its LaTeX and delimiters.
+
+The background worker keeps only the current preview in memory outside
+the temporary TeX directory. It skips Markdown code, incomplete formulas,
+shell mode and drafts over 64 KiB. A formula must be under 4096 bytes.
+If the preview cannot fit or TeX fails, the editor still shows the source.
 
 ## Sidebar previews
 
@@ -225,7 +248,23 @@ Pass `--launchers-only` before the host name to keep its active patched build.
 - `inline_media.rs`, `inline_kitty.rs`, `inline_raster.rs` implement Rust image
   preparation, bounded caches, scrolling and tmux cleanup. WezTerm uploads an
   image once and reuses placements/crops; eligible JPEGs keep original bytes.
+  When a new WezTerm client attaches to tmux, the foreground pane checks
+  graphics support once and uploads the visible images to that client.
+  Scrolling moves existing formula placements without clearing them first.
   Other clients use native SIXEL. All tmux queries have null stdin and timeouts.
 - `render.py` prepares display math.
 - `sidebar_pdf.rs` renders PDF pages with Poppler and uses the existing inline
   image painter for WezTerm over SSH/tmux.
+
+## Local image drafts
+
+On the owned screen, the Rust composer uses its existing background decoder
+and the inline Kitty or SIXEL painter. Local attachments share an 18 × 6 cell
+strip with one cell between previews. A count shows any remaining images.
+The strip preserves image proportions. Preview packets stay in memory and the
+Kitty cache reuses identical tiles. No thumbnail file is written to the media cache.
+
+Typing starts below the images. Move back into the reference row to edit it.
+Small panes and terminals without graphics keep the editable references.
+Only layout changes. Undo, the original attachment, and submitted text keep
+their original data. Pasting literal text such as \`[Image #1]\` adds no break.

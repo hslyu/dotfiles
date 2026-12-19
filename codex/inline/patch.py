@@ -2,7 +2,6 @@
 """Patch existing Markdown and terminal render paths, without adding commands."""
 from pathlib import Path
 import re
-import shutil
 import sys
 
 
@@ -31,13 +30,42 @@ def patch_ssh_sidebar(root, change):
            '\n        && area.width >= side_pane::MIN_SPLIT_WIDTH')
 
 
+class SourcePatch:
+    """Read each upstream file once. Validate every edit before writing any output."""
+
+    def __init__(self, root):
+        self.root = root
+        self.sources = {}
+        self.edits = {}
+
+    def source(self, name):
+        if name not in self.sources:
+            self.sources[name] = (self.root / name).read_text()
+        return self.sources[name]
+
+    def current(self, name):
+        return self.edits[name] if name in self.edits else self.source(name)
+
+    def change(self, name, old, new):
+        text = self.current(name)
+        start = text.find(old)
+        if not old or start < 0 or text.find(old, start + len(old)) >= 0:
+            reason = 'missing' if start < 0 else 'ambiguous'
+            raise RuntimeError(f'Incompatible Codex source: {name}: {reason} {old[:90]!r}')
+        self.edits[name] = text[:start] + new + text[start + len(old):]
+
+    def write(self):
+        for name, text in self.edits.items():
+            path = self.root / name
+            if not path.parent.is_dir():
+                path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+
 def apply(root):
-    root=Path(root)/'codex-rs/tui/src'
-    edits={}
-    def change(name,old,new):
-        text = edits[name] if name in edits else (root / name).read_text()
-        if text.count(old)!=1: raise RuntimeError(f'Incompatible Codex source: {name}: {old[:70]!r}')
-        edits[name]=text.replace(old,new,1)
+    root = Path(root) / 'codex-rs/tui/src'
+    patch = SourcePatch(root)
+    edits, change = patch.edits, patch.change
     change('../../Cargo.toml','members = [','members = [\n    "inline-raster",')
     patch_build_profile(change)
     patch_ssh_sidebar(root, change)
@@ -133,7 +161,7 @@ def apply(root):
         settings = '    let local_settings = crate::local_settings::LocalSettings::for_tui(&config, &tui);'
     change('lib.rs', settings, '    crate::inline_media::set_active(mode.is_owned());\n' + settings)
     change('markdown_render.rs','let math = math::MathMarkdown::new(input, options, width);','let math = math::MathMarkdown::new_with_cwd(input, options, width, cwd);')
-    if 'if let ([line], Some(link))' in (root/'history_cell/patches.rs').read_text():
+    if 'if let ([line], Some(link))' in patch.source('history_cell/patches.rs'):
         change('history_cell/patches.rs', '''        vec![truncate_line_with_ellipsis_if_overflow(
             line,
             width as usize,
@@ -161,21 +189,21 @@ def apply(root):
     else:
         patch_legacy_view_image(change)
     if (root/'sidebar_image.rs').exists():
-        document=(root/'app/sidebar_document.rs').read_text()
+        document=patch.source('app/sidebar_document.rs')
         patch_pdf(change, document)
         sidebar=(Path(__file__).parent/'sidebar_pdf.rs').read_text()
-        if 'pub(crate) enum HintFocus' in (root/'footer_hint.rs').read_text():
+        if 'pub(crate) enum HintFocus' in patch.source('footer_hint.rs'):
             sidebar=sidebar.replace('crate::footer_hint::shortcut(', 'crate::footer_hint::Hint::key(')
             sidebar=sidebar.replace('crate::footer_hint::HintLine::new(hints, area.width)',
                                     'crate::footer_hint::HintFocus::Active.render_row(hints, area.width)')
-        (root/'sidebar_pdf.rs').write_text(sidebar)
+        edits['sidebar_pdf.rs'] = sidebar
         ropen=(Path(__file__).parent/'ropen.rs').read_text()
         if 'let resolver = server.file_system();' in document:
             ropen=ropen.replace('server.request_view()', 'server.file_system()')
         if 'enum DocumentSource' in document:
             ropen=ropen.replace('(doc.source, Some(doc.path.parent()?))',
                 'let DocumentSource::File { thread, .. } = doc.source else { return None; };\n            (thread, Some(doc.path.parent()?))')
-        (root/'app/ropen.rs').write_text(ropen)
+        edits['app/ropen.rs'] = ropen
     # Don't start a desktop session just to read motion preferences over SSH.
     motion = 'system_motion.rs'
     if (root/motion).is_file():
@@ -203,29 +231,53 @@ def apply(root):
            '        Some(crate::inline_media::copy_math(text))\n    }\n\n    /// A PRIMARY write')
     change('markdown_copy.rs', '    (out, CopyFormat::Markdown)\n}',
            '    (crate::inline_media::copy_math(out), CopyFormat::Markdown)\n}')
-    patch_account_startup(root, change)
-    patch_shared_history(root, change, edits)
-    patch_terminal(root, change)
-    for name,text in edits.items(): (root/name).write_text(text)
+    patch_account_startup(patch)
+    patch_shared_history(patch)
+    # The test TUI must wrap stdout and enable the same image variants as the real TUI.
+    if (root/'transcript_image/composer.rs').is_file():
+        patch_composer(patch)
+        patch_draft_math(change)
+        patch_graphics_reattach(change, probe)
+        for name in ('app/sidebar_document_tests.rs', 'app/tests.rs', 'app/tests/key_chords.rs',
+                     'app/tests/pagination_completion_tests.rs', 'tui/test_support.rs'):
+            if (root/name).is_file():
+                text = patch.current(name)
+                text = re.sub(r'CrosstermBackend::new\(((?:std::io::)?stdout\(\))\)',
+                              r'CrosstermBackend::new(crate::frame_output::FrameWriter::new(\1))', text)
+                edits[name] = text.replace('Ok(DocumentContent::Image(_)) => panic!',
+                                           'Ok(DocumentContent::Image(_) | DocumentContent::Pdf(_)) => panic!')
+        edits[probe] = edits[probe].replace('                /*query_identity*/',
+            '                /*query_inline*/ false,\n                /*query_identity*/')
+    patch_terminal(patch)
     for name in ('frame_output.rs', 'inline_media.rs', 'inline_kitty.rs'):
-        shutil.copyfile(Path(__file__).parent / name, root / name)
-    (root/'inline_raster.rs').write_text('pub(crate) use codex_inline_raster::*;\n')
-    raster=root/'../../inline-raster'
-    (raster/'src').mkdir(parents=True,exist_ok=True)
-    (raster/'Cargo.toml').write_text((Path(__file__).parent/'raster.Cargo.toml').read_text())
-    (raster/'src/lib.rs').write_text((Path(__file__).parent/'inline_raster.rs').read_text())
+        edits[name] = (Path(__file__).parent / name).read_text()
+    edits['inline_raster.rs'] = 'pub(crate) use codex_inline_raster::*;\n'
+    edits['../../inline-raster/Cargo.toml'] = (Path(__file__).parent / 'raster.Cargo.toml').read_text()
+    edits['../../inline-raster/src/lib.rs'] = (Path(__file__).parent / 'inline_raster.rs').read_text()
+    patch.write()
 
 
-def patch_account_startup(root, change):
+def patch_account_startup(patch):
+    change = patch.change
     # Factor out upstream's terminal constructor so both paths paint exactly
     # once. Keep the same event stream, draft, paste state and submission intent.
     name = 'startup_orchestration.rs'
-    src = (root/name).read_text()
-    start = src.index('    let (initialized_terminal, terminal_restore_guard) =')
-    size = src.index('    // Snapshot the backend size', start)
-    unpack = src.index('    let startup_presentation::StartupPresentation', size)
-    finish = src.index('    screen.use_alt_screen =', unpack)
-    end = src.index('    let implicit_connection =', finish)
+    src = patch.source(name)
+    # Bound the extraction to the constructor, independently of any code
+    # inserted or moved before and after it by newer upstream versions.
+    def locate(marker, start=0):
+        index = src.find(marker, start)
+        if index == -1:
+            raise RuntimeError(f'Incompatible Codex source: {name}: missing {marker!r}')
+        return index
+
+    start = locate('    let (initialized_terminal, terminal_restore_guard) =')
+    size = locate('    // Snapshot the backend size', start)
+    unpack = locate('    let startup_presentation::StartupPresentation', size)
+    finish = locate('    screen.use_alt_screen =', unpack)
+    draft = locate('    let mut startup_draft = startup_draft::StartupDraft::new(', finish)
+    closing = '\n    )?;\n\n'
+    end = locate(closing, draft) + len(closing)
     constructor = src[start:size] + src[finish:end].replace(
         '    let mut startup_draft = startup_draft::StartupDraft::new(',
         '    startup_draft::StartupDraft::new(').rstrip().removesuffix('?;')
@@ -239,7 +291,8 @@ def patch_account_startup(root, change):
     );
 
 ''')
-    action = src[src.index('    let session_action = if cli.fork_picker'):src.index('    // Local-daemon discovery')]
+    session = locate('    let session_action = if cli.fork_picker')
+    action = src[session:locate('    // Local-daemon discovery', session)]
     change(name, action, '')
     marker = 'pub(super) async fn run_main_inner('
     change(name, marker, '''async fn open_draft(
@@ -256,6 +309,18 @@ def patch_account_startup(root, change):
     # Only local presentation settings are needed for editing. Resolve the
     # selected home before loading its policy, configuration or app server.
     marker = '    let (sandbox_mode, approval_policy) = if cli.dangerously_bypass_approvals_and_sandbox {'
+    # Only the account picker draws a preview. Wait for the accessibility
+    # preference exactly once, keeping normal startup concurrent with discovery.
+    preview_motion = ''
+    if '        motion_ready,\n' in src:
+        action += '    let mut motion_ready = std::pin::pin!(motion_ready);\n'
+        preview_motion = '            motion_ready.as_mut(),\n'
+        change(name, '        motion_ready,\n', """        if early_draft.is_some() {
+            futures::future::Either::Left(std::future::ready(Ok(crate::system_motion::mode())))
+        } else {
+            futures::future::Either::Right(motion_ready)
+        },
+""")
     change(name, marker, action + '''
     let early_draft = if let Some(socket) = std::env::var_os("CODEX_INLINE_SELECT") {
         use tokio::io::AsyncReadExt;
@@ -266,7 +331,7 @@ def patch_account_startup(root, change):
             loader_overrides.clone(),
             cli.config_overrides.parse_overrides().map_err(std::io::Error::other)?,
             config_cwd_for_app_server_target(cli.cwd.as_deref(), &AppServerTarget::Embedded, false)?,
-        ).await?;
+''' + preview_motion + '''        ).await?;
         let initial = if cli.resume_picker || cli.fork_picker || cli.agents_overview {
             startup_draft::StartupDraftInitialScreen::SessionPicker
         } else {
@@ -286,7 +351,8 @@ def patch_account_startup(root, change):
 ''' + marker)
 
 
-def patch_shared_history(root, change, edits):
+def patch_shared_history(patch):
+    root, change, edits = patch.root, patch.change, patch.edits
     # Use the resolved SQLite root for rollout files and locks when opted in.
     change('../../core/src/rollout.rs', '''impl codex_rollout::RolloutConfigView for Config {
     fn codex_home(&self) -> &std::path::Path {
@@ -319,7 +385,7 @@ impl codex_rollout::RolloutConfigView for Config {
 
     # A background server for another login may predate the shared-root setting.
     startup = 'startup_orchestration.rs'
-    cloud = '\n        && !cli.cloud.enabled' if 'cli.cloud.enabled' in (root/startup).read_text() else ''
+    cloud = '\n        && !cli.cloud.enabled' if 'cli.cloud.enabled' in patch.source(startup) else ''
     marker = '    let mut launch_loader_overrides = loader_overrides.clone();'
     change(startup, marker, '''    if explicit_remote_endpoint.is_none()''' + cloud + '''
         && std::env::var_os("CODEX_INLINE_HISTORY_HOME")
@@ -352,15 +418,24 @@ impl codex_rollout::RolloutConfigView for Config {
         # Upstream test fixtures use isolated homes. Keep their account filter.
         for test in ('app/tests.rs', 'app/tests/side_chat_policy_tests.rs'):
             if (root/test).is_file():
-                text = edits[test] if test in edits else (root/test).read_text()
+                text = patch.current(test)
                 edits[test] = text.replace(
                     '.list_saved_side_chats(parent, app.config.codex_home.as_path())',
                     '.list_saved_side_chats(parent, app.config.codex_home.as_path(), false)')
 
     # Only local picker requests opt out of account-scoped discovery.
     picker = 'resume_picker.rs'
-    change(picker, '    let has_multiple_backends = app_servers.len() > 1;',
-           '''    let show_all = show_all
+    if 'backend.session.backend_id() == filter_owner' in patch.source(picker):
+        # 0.179 resolves the directory filter per backend. Only the selected
+        # local backend carries a config with an opted-in shared history.
+        marker = '    let uses_remote_workspace = app_server.session.uses_remote_workspace();'
+        change(picker, marker, marker + '''
+    let show_all = show_all
+        || (!app_server.uses_remote_filesystem
+            && app_server.config.as_ref().is_some_and(|c| c.shared_history_home().is_some()));''')
+    else:
+        change(picker, '    let has_multiple_backends = app_servers.len() > 1;',
+               '''    let show_all = show_all
         || (!uses_remote_filesystem && config.shared_history_home().is_some());
     let has_multiple_backends = app_servers.len() > 1;''')
     change(picker, '                    let params = thread_list_params(',
@@ -374,7 +449,7 @@ impl codex_rollout::RolloutConfigView for Config {
                     }
                     let page = tokio::select! {''')
 
-    lookup = 'discover_threads' if '.discover_threads(latest_session_lookup_params(' in (root/'lib.rs').read_text() else 'thread_list'
+    lookup = 'discover_threads' if '.discover_threads(latest_session_lookup_params(' in patch.source('lib.rs') else 'thread_list'
     change('lib.rs', f'''        let response = app_server
             .{lookup}(latest_session_lookup_params(
                 model_providers.clone(),
@@ -408,7 +483,7 @@ impl codex_rollout::RolloutConfigView for Config {
     change(history, 'try_acquire_rollout_maintenance_lock(config.codex_home.as_path())',
            'try_acquire_rollout_maintenance_lock(config.history_home())')
     title = 'self.restore_saved_chat_title(config.codex_home.as_path(),'
-    if title in (root/history).read_text():
+    if title in patch.source(history):
         change(history, title, 'self.restore_saved_chat_title(config.history_home(),')
 
     exec_src = '../../exec/src/lib.rs'
@@ -416,6 +491,457 @@ impl codex_rollout::RolloutConfigView for Config {
            '                        current_account_only: config.shared_history_home().is_none(),')
     change(exec_src, 'find_thread_meta_by_name_str(&config.codex_home,',
            'find_thread_meta_by_name_str(config.history_home(),')
+
+
+def patch_graphics_reattach(change, probe):
+    # Query once per newly attached WezTerm. Never let a background observer
+    # read stdin or send a graphics response to another pane's editor.
+    change('app.rs', '''    fn prepare_frame_images(&mut self, tui: &tui::Tui) -> Option<crate::pets::ImageProtocol> {''',
+           '''    fn prepare_frame_images(&mut self, tui: &tui::Tui) -> Option<crate::pets::ImageProtocol> {
+        #[cfg(unix)]
+        if crate::inline_media::take_recheck() {
+            tui.event_broker.recheck_graphics();
+        }''')
+    change('tui/event_stream.rs', '    pub(crate) const SUSPEND_TIMEOUT_MESSAGE: &\'static str =',
+           '''    pub(crate) fn recheck_graphics(&self) {
+        // Keep any pending key/drag lookahead. Only suspend the tty reader.
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(state.source, EventBrokerState::Paused) {
+            return;
+        }
+        state.source = EventBrokerState::Start;
+        if let Some(palette) = state.palette.as_mut() {
+            palette.pause();
+        }
+        // Dropping a stream only signals cancellation. Acquire the shared
+        // reader before sending anything so a departing worker cannot read
+        // the reply as keystrokes. Retry on the next tick during a paste.
+        let reader = crossterm::event::TerminalEventStream::default();
+        if reader.can_query() {
+            let query = crate::inline_media::probe_query();
+            if !query.is_empty()
+                && let Err(err) = crate::terminal_probe::recheck_graphics(&query)
+            {
+                tracing::debug!(%err, "terminal graphics recheck failed");
+            }
+        }
+        drop(reader);
+        drop(state);
+        let _ = self.resume_events_tx.send(());
+    }
+
+    pub(crate) const SUSPEND_TIMEOUT_MESSAGE: &'static str =''')
+    change(probe, '    fn read_startup_probe(',
+           '''    // As at startup, time-bound the reply and return unrelated input
+    // (including pasted text) to the normal decoder, even on timeout.
+    pub(crate) fn recheck_graphics(query: &[u8]) -> io::Result<()> {
+        let mut tty = Tty::open()?;
+        tty.write_all(query)?;
+        let deadline = Instant::now() + super::DEFAULT_TIMEOUT;
+        let mut buffer = Vec::new();
+        let result = (|| -> io::Result<()> {
+            while buffer.len() < MAX_STARTUP_PROBE_BYTES && Instant::now() < deadline {
+                if !tty.poll_readable(deadline.saturating_duration_since(Instant::now()))? {
+                    break;
+                }
+                tty.read_available(&mut buffer, deadline, MAX_STARTUP_PROBE_BYTES)?;
+                if crate::inline_media::observe_probe(&buffer) {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        drop(tty);
+        crossterm::event::buffer_input(&crate::inline_media::filter_probe(&buffer))?;
+        result
+    }
+
+    fn read_startup_probe(''')
+
+
+def patch_draft_math(change):
+    # Use the transcript parser's escaping, currency and Markdown protection.
+    # In the editor, copied displays can also sit in the middle of prose.
+    math = 'markdown_render/math.rs'
+    change('markdown_render.rs', 'mod math;', 'mod math;\npub(crate) use math::FormulaIndex;')
+    change(math, '        let mut result = Self {', '''        Self::parse(input, options, width, cwd, None)
+    }
+
+    fn parse(input: &'a str, options: Options, width: Option<usize>,
+             cwd: Option<&std::path::Path>, mut spans: Option<&mut Vec<Range<usize>>>) -> Self {
+        let draft = spans.is_some();
+        let mut result = Self {''')
+    change(math, 'let rejected_display = display && line_has_text;',
+           'let rejected_display = !draft && display && line_has_text;')
+    change(math, '                    if !rejected_display\n', '                    if !draft && !rejected_display\n')
+    change(math, '            let rendered = if super::preferences::current().math && formula.len() < MAX_MATH_BYTES {',
+           '''            if let Some(ranges) = &mut spans {
+                offset = span.end;
+                if formula.len() < MAX_MATH_BYTES && !formula.trim().is_empty() {
+                    ranges.push(start + open.len()..end);
+                }
+                continue;
+            }
+            let rendered = if super::preferences::current().math && formula.len() < MAX_MATH_BYTES {''')
+    change(math, '                    let span = start..input.len();',
+           '                    if draft { break; }\n                    let span = start..input.len();')
+    change(math, '        for (event, range) in Parser::new_ext(input, options).into_offset_iter() {',
+           '''        if draft { return result; }
+        for (event, range) in Parser::new_ext(input, options).into_offset_iter() {''')
+    change(math, 'mod render;', r'''mod render;
+
+/// Store only byte ranges. Moving the caret never reparses or copies the draft.
+#[derive(Debug, Default)]
+pub(crate) struct FormulaIndex {
+    revision: Option<u64>,
+    spans: Vec<Range<usize>>,
+}
+
+impl FormulaIndex {
+    pub(crate) fn nearest<'a>(&mut self, text: &'a str, revision: u64, cursor: usize) -> Option<&'a str> {
+        if !super::preferences::current().math {
+            return None;
+        }
+        if self.revision != Some(revision) {
+            self.revision = Some(revision);
+            self.spans.clear();
+            if text.len() <= 65536 && text.contains(['$', '\\']) {
+                let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+                MathMarkdown::parse(text, options, None, None, Some(&mut self.spans));
+            }
+        }
+        let i = self.spans.partition_point(|span| span.end < cursor);
+        let before = self.spans[..i].last();
+        let after = self.spans.get(i);
+        let span = match (before, after) {
+            (Some(a), Some(b)) if cursor - a.end <= b.start.saturating_sub(cursor) => a,
+            (_, Some(b)) => b,
+            (a, None) => a?,
+        };
+        text.get(span.clone())
+    }
+}
+''')
+    change('bottom_pane/textarea.rs', '    wrap_cache: RefCell<Option<WrapCache>>,',
+           '    formulas: RefCell<crate::markdown_render::FormulaIndex>,\n    wrap_cache: RefCell<Option<WrapCache>>,')
+    change('bottom_pane/textarea.rs', '            wrap_cache: RefCell::new(None),',
+           '            formulas: RefCell::default(),\n            wrap_cache: RefCell::new(None),')
+    change('bottom_pane/textarea.rs', '    pub fn text(&self) -> &str {',
+           '''    pub(super) fn draft_formula(&self) -> Option<&str> {
+        self.formulas.borrow_mut().nearest(&self.text, self.text_revision, self.cursor_pos)
+    }
+
+    pub fn text(&self) -> &str {''')
+    change('bottom_pane/chat_composer.rs', '    pub(crate) fn current_cursor(&self) -> usize {',
+           '''    pub(super) fn draft_formula(&self) -> Option<&str> {
+        if self.draft.is_bash_mode || !self.draft.input_enabled {
+            return None;
+        }
+        self.draft.textarea.draft_formula()
+    }
+
+    pub(crate) fn current_cursor(&self) -> usize {''')
+    change('bottom_pane/mod.rs', '    pub(crate) fn composer_local_images(&self) -> &[LocalImageAttachment] {',
+           '''    pub(crate) fn draft_formula(&self) -> Option<&str> {
+        self.composer.draft_formula()
+    }
+
+    pub(crate) fn composer_local_images(&self) -> &[LocalImageAttachment] {''')
+    change('chatwidget/rendering.rs', '''        self.composer_images = if local && !self.bottom_pane.composer_local_images().is_empty()
+            && self.no_modal_or_popup_active()''',
+           '''        let active = local && self.no_modal_or_popup_active();
+        let formula = active.then(|| self.bottom_pane.draft_formula()).flatten();
+        self.composer_images = if active && (formula.is_some() || !self.bottom_pane.composer_local_images().is_empty())''')
+    change('chatwidget/rendering.rs', '                protocol, cell_size, self.composer_images.take(), frames,\n            )',
+           '''                protocol, cell_size, self.composer_images.take(), frames,
+            ).map(|mut previews| {
+                previews.update_formula(formula);
+                previews
+            })''')
+    tile = 'transcript_image/composer.rs'
+    change(tile, '    style: TileStyle,\n    frames: FrameRequester,', '''    style: TileStyle,
+    math: crate::inline_media::FormulaPreview,
+    frames: FrameRequester,''')
+    change(tile, '            frames: frames.clone(),', '''            frames: frames.clone(),
+            math: Default::default(),''')
+    change(tile, '    /// In narrow panes keep the editable references instead of an empty strip.',
+           '''    pub(crate) fn update_formula(&mut self, formula: Option<&str>) {
+        self.math.update(formula.filter(|_| self.style.inline));
+    }
+
+    /// In narrow panes keep the editable references instead of an empty strip.''')
+    change(tile, '''        if visible > 0 {
+            HEIGHT
+        } else {
+            0
+        }''', '''        let strip = if visible > 0 { HEIGHT } else { 0 };
+        strip + self.math.tile(width).map_or(0, |tile| tile.area().height)''')
+    change(tile, '        let mut x = area.x;', '''        self.math.request(area.width, self.style.cell_size, self.style.protocol, &self.frames);
+        let mut x = area.x;''')
+    change(tile, '        let mut ordered: Vec<_> = attachments.iter().collect();',
+           '''        let strip = if visible > 0 { HEIGHT } else { 0 };
+        if let Some(tile) = self.math.tile(area.width)
+            && area.height >= strip + tile.area().height
+        {
+            let rect = Rect { x: area.x, y: area.y + strip, ..tile.area() };
+            inline.push(tile.clone().at(rect));
+        }
+        if visible == 0 || area.height < HEIGHT { return; }
+        let mut ordered: Vec<_> = attachments.iter().collect();''')
+
+
+def patch_composer(patch):
+    root, change = patch.root, patch.change
+    # Only the local composer may read local paths. Leave transcript protocol detection alone.
+    change('app.rs', '''        let protocol = protocol.filter(|_| {
+            !self.app_server_target.uses_remote_workspace()
+                && crate::projectless::has_only_local_environments(&self.environment_manager)
+        });
+        self.chat_widget
+            .prepare_composer_images(protocol, cell_size, &tui.frame_requester());''',
+           '''        let local = !self.app_server_target.uses_remote_workspace()
+            && crate::projectless::has_only_local_environments(&self.environment_manager);
+        let protocol = protocol.filter(|_| local);
+        self.chat_widget
+            .prepare_composer_images(local, protocol, cell_size, &tui.frame_requester());''')
+    change('chatwidget/rendering.rs', '''    pub(crate) fn prepare_composer_images(
+        &mut self,''', '''    pub(crate) fn prepare_composer_images(
+        &mut self,
+        local: bool,''')
+    change('chatwidget/rendering.rs', '''        self.composer_images = protocol
+            .filter(|_| {
+                !self.bottom_pane.composer_local_images().is_empty()
+                    && self.no_modal_or_popup_active()
+            })
+            .and_then(|protocol| {
+                crate::transcript_image::composer::ComposerImages::for_terminal(
+                    protocol,
+                    cell_size,
+                    self.composer_images.take(),
+                    frames,
+                )
+            });''', '''        self.composer_images = if local && !self.bottom_pane.composer_local_images().is_empty()
+            && self.no_modal_or_popup_active()
+        {
+            crate::transcript_image::composer::ComposerImages::for_terminal(
+                protocol, cell_size, self.composer_images.take(), frames,
+            )
+        } else {
+            None
+        };''')
+    change('bottom_pane/chat_composer/status_surface_tests.rs',
+           '        crate::pets::ImageProtocol::Kitty,','        Some(crate::pets::ImageProtocol::Kitty),')
+    for name, line in [('app/owned_transcript.rs','frame.image_placements.extend(previews.placements.take());'),
+                       ('app.rs','frame.image_placements = previews.placements.take();')]:
+        change(name, line, line + '\n                frame.inline_viewports.extend(previews.inline.take());')
+    # The editor now has a separate reference row without a preview. With a
+    # visible strip that row collapses and the six image rows take its place.
+    status = 'bottom_pane/chat_composer/status_surface_tests.rs'
+    change(status, '''        (true, 4, (0, 0, 1)),
+        (true, 5, (0, 1, 1)),
+        (true, 6, (0, 1, 1)),
+        (true, 8, (0, 1, 1)),
+        (true, 9, (4, 1, 1)),
+        (true, 10, (4, 2, 1)),
+        (false, 8, (0, 1, 1)),
+        (false, 9, (4, 1, 1)),''', '''        (true, 4, (0, 0, 0)),
+        (true, 5, (0, 0, 1)),
+        (true, 6, (0, 1, 1)),
+        (true, 10, (0, 2, 1)),
+        (true, 11, (6, 1, 1)),
+        (true, 12, (6, 2, 1)),
+        (false, 10, (0, 1, 1)),
+        (false, 11, (6, 1, 1)),''')
+    change(status, 'height, 3 + expected.0', 'height, 3 + u16::from(expected.0 == 0) + expected.0')
+    change(status, 'cap == 8 || cap == 9', 'cap == 10 || cap == 11')
+    change(status, 'let hints_only = composer.layout_with_options(Rect::new(0, 0, 32, 8)',
+           'let hints_only = composer.layout_with_options(Rect::new(0, 0, 32, 10)')
+    change(status, '        (4, 0, 1)\n', '        (6, 0, 1)\n')
+
+    snap = ('bottom_pane/chat_composer/snapshots/codex_tui__bottom_pane__chat_composer__'
+            'status_surface__tests__thumbnails_fit_after_basic_footer_rows_and_before_extra_status.snap')
+    if (root/snap).is_file():
+        current = patch.source(snap)
+        change(snap, current[current.index('height 8\n'):], '''height 10
+|                                |
+|› [Image #1]                    |
+|  draft                         |
+|                                |
+|  one                           |
+|  two…                          |
+|      Plan mode (⇧tab to cycle) |
+
+height 11
+|                                |
+|  [Image #1]                    |
+|                                |
+|                                |
+|                                |
+|                                |
+|                                |
+|› draft                         |
+|                                |
+|  one…                          |
+|      Plan mode (⇧tab to cycle) |
+''')
+    # Click the actual label. Its following insertion point can now be below it.
+    change('bottom_pane/chat_composer/mouse_tests.rs', '''        composer.render(area, &mut Buffer::empty(area));
+        let (x, y) = composer.cursor_pos(area).unwrap();
+        // Double-clicking inside the label''', '''        let mut buffer = Buffer::empty(area);
+        composer.render(area, &mut buffer);
+        let end = area.positions().find(|p| buffer[*p].symbol() == "]").unwrap();
+        // Double-clicking inside the label''')
+    change('bottom_pane/chat_composer/mouse_tests.rs', 'mouse(&mut composer, area, kind, x - 1, y);',
+           'mouse(&mut composer, area, kind, end.x, end.y);')
+    # Vim's rich-register snapshots contain adjacent image and paste markers.
+    for suffix in ('linewise_rich_put_into_empty_composer', 'rich_paste_before', 'rich_register'):
+        snap = f'bottom_pane/snapshots/codex_tui__bottom_pane__chat_composer__tests__vim_{suffix}.snap'
+        if not (root/snap).is_file(): continue
+        initial = patch.source(snap)
+        rows = initial.splitlines()
+        index = next(i for i,r in enumerate(rows) if '[Image #' in r)
+        parts = rows[index][1:-1].rstrip().split('][Pasted')
+        width = len(rows[index]) - 2
+        for _ in parts[1:]:
+            rows.pop(rows.index('"' + ' ' * width + '"', index))
+        lines = [parts[0]+']'] + ['  [Pasted'+x+']' for x in parts[1:-1]] + ['  [Pasted'+parts[-1]]
+        rows[index:index+1] = ['"' + line.ljust(width) + '"' for line in lines]
+        change(snap, initial, '\n'.join(rows)+'\n')
+    tile = 'transcript_image/composer.rs'
+    change(tile, '''// Six columns by three rows is square with typical 8 × 16 pixel cells.
+const WIDTH: u16 = 6;
+const HEIGHT: u16 = 3;''', '''use crate::inline_media::Placement;
+
+const WIDTH: u16 = 18;
+const HEIGHT: u16 = 6;''')
+    change(tile, 'struct TileStyle {','struct TileStyle {\n    inline: bool,')
+    change(tile, 'type Tile = Option<Arc<TranscriptImage>>;', '''#[derive(Clone)]
+enum PreviewTile {
+    Native(Arc<TranscriptImage>),
+    Inline(Placement),
+}
+type Tile = Option<PreviewTile>;''')
+    change(tile, '    pub(crate) placements: RefCell<Vec<ImagePlacement>>,',
+           '    pub(crate) placements: RefCell<Vec<ImagePlacement>>,\n    pub(crate) inline: RefCell<Vec<Placement>>,')
+    change(tile, '        protocol: ImageProtocol,','        protocol: Option<ImageProtocol>,')
+    change(tile, '        // Kitty can scale a nominal raster into its cell placement. Sixel needs physical pixels.',
+           '''        let geometry = crate::inline_media::pdf_geometry();
+        let (protocol, cell_size) = match geometry {
+            Some(([w, h], cached)) => (
+                if cached { ImageProtocol::Kitty } else { ImageProtocol::Sixel },
+                Some((u32::from(w), u32::from(h))),
+            ),
+            None => (protocol?, cell_size),
+        };''')
+    change(tile, '        let style = TileStyle {', '        let style = TileStyle {\n            inline: geometry.is_some(),')
+    change(tile, '            placements: RefCell::default(),','            placements: RefCell::default(),\n            inline: RefCell::default(),')
+    change(tile, '        placements.clear();','        placements.clear();\n        let mut inline = self.inline.borrow_mut();\n        inline.clear();')
+    change(tile, '                        .map(|preview| Arc::new(style.make_tile(&preview, size)));',
+           '''                        .and_then(|preview| {
+                            let image = style.make_tile(&preview, size);
+                            if style.inline {
+                                Placement::draft(image).map(PreviewTile::Inline)
+                            } else {
+                                Some(PreviewTile::Native(Arc::new(image)))
+                            }
+                        });''')
+    change(tile, '            if let Some(image) = image {','''            if let Some(PreviewTile::Inline(view)) = image {
+                inline.push(view.at(tile));
+            } else if let Some(PreviewTile::Native(image)) = image {''')
+    change(tile, '        let scale = width.div_ceil(384).max(height.div_ceil(160));',
+           '''        if self.protocol == ImageProtocol::Sixel && width <= 576 && height <= 384 {
+            return Some((width, height));
+        }
+        let scale = width.div_ceil(256).max(height.div_ceil(160));''')
+    change(tile, '''            } else {
+                Paragraph::new(attachment.placeholder.as_str())''', '''            } else if !self.style.inline || !loading.is_loading() {
+                Paragraph::new(attachment.placeholder.as_str())''')
+    change(tile, '        } else if hidden > 0 && u32::from(width) >= 2 + hidden.ilog10() {\n            2\n', '')
+    change(tile, 'let (visible, hidden) = visible_thumbnails(width, count);',
+           'let (visible, _) = visible_thumbnails(width, count);')
+    change(tile, '    /// Reserve a blank row between any visible strip and the draft.',
+           '    /// In narrow panes keep the editable references instead of an empty strip.')
+    change(tile, '            HEIGHT + 1', '            HEIGHT')
+    layout = 'bottom_pane/chat_composer/composer_layout.rs'
+    change(layout, '        let input_height = [', '        let mut input_height = [')
+    change('bottom_pane/chat_composer.rs', '            if state.scroll > 0 {',
+           '''            if state.scroll > 1 || (state.scroll == 1 && (thumbnails.is_empty()
+                || !self.draft.textarea.image_caption(textarea_rect.width))) {''')
+    change('bottom_pane/textarea.rs', '        self.elements.push(TextElement { id, range });',
+           '        self.wrap_cache.replace(None);\n        self.elements.push(TextElement { id, range });')
+    change('bottom_pane/textarea.rs', '        let len_before = self.elements.len();',
+           '        self.wrap_cache.replace(None);\n        let len_before = self.elements.len();')
+    change(layout, '''        if thumbnails <= available.saturating_sub(basic) {
+            available -= thumbnails;''', '''        // When the strip represents the leading references, let the editor
+        // scroll just that row away. Moving back into it restores normal editing.
+        let caption = u16::from(thumbnails > 0 && self.draft.textarea.image_caption(inner_width));
+        if thumbnails - caption <= available.saturating_sub(basic) {
+            input_height -= caption;
+            available -= thumbnails - caption;''')
+    patch_image_wrapping(patch)
+
+
+def patch_image_wrapping(patch):
+    # Use exactly the upstream width policy for captions and the editable tail.
+    change = patch.change
+    area = 'bottom_pane/textarea.rs'
+    wrap = 'wrapping::wrapped_lines(display_text.as_ref(), width'
+    width_arg = ', self.ambiguous_width'
+    if wrap + width_arg + ')' not in patch.source(area):
+        width_arg = ''
+    change(area, wrap + width_arg + ')', 'self.draft_lines(&display_text, width)')
+    change('bottom_pane/textarea.rs', '    /// Returns cached grapheme-safe visual ranges, including cursor-position sentinel bytes.',
+           r'''    fn image_ranges(&self) -> impl Iterator<Item = &Range<usize>> {
+        self.text_element_ranges().filter(|r| {
+            self.text[r.start..r.end].strip_prefix("[Image #")
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| s.parse::<usize>().is_ok())
+        })
+    }
+
+    pub(super) fn image_caption(&self, width: u16) -> bool {
+        let rows = self.wrapped_lines(width);
+        let Some(next) = rows.get(1) else { return false };
+        if self.cursor_pos < next.start || self.mouse_selection.is_some() {
+            return false;
+        }
+        let mut pos = 0;
+        for r in self.image_ranges() {
+            if r.start != pos { break; }
+            pos = r.end + usize::from(self.text.as_bytes().get(r.end) == Some(&b' '));
+            if pos == next.start { return true; }
+        }
+        false
+    }
+
+    // Visual breaks only. Keep original UTF-8 offsets, undo and submitted text.
+    fn draft_lines(&self, text: &str, width: u16) -> Vec<Range<usize>> {
+        let mut images = self.image_ranges().peekable();
+        let mut lines = Vec::new();
+        let mut start = 0;
+        while let Some(range) = images.next() {
+            let end = range.end;
+            let next = end + usize::from(text.as_bytes().get(end) == Some(&b' '));
+            if text[next..].starts_with('\n') || images.peek().is_some_and(|r| r.start == next) {
+                continue;
+            }
+            let mut rows = wrapping::wrapped_lines(&text[start..end], __WRAP_WIDTH__);
+            if rows.len() > 1 && rows.last().is_some_and(|row| row.start == end - start) {
+                rows.pop();
+            }
+            lines.extend(rows.into_iter().map(|r| r.start + start..r.end + start));
+            start = next;
+        }
+        let tail = wrapping::wrapped_lines(&text[start..], __WRAP_WIDTH__);
+        if start == 0 {
+            return tail;
+        }
+        lines.extend(tail.into_iter().map(|r| r.start + start..r.end + start));
+        lines
+    }
+
+    /// Returns cached grapheme-safe visual ranges, including cursor-position sentinel bytes.'''
+           .replace('__WRAP_WIDTH__', 'width' + width_arg))
 
 
 def patch_pdf(change, document):
@@ -440,10 +966,64 @@ def patch_pdf(change, document):
             return Ok(AppRunControl::Continue);
         }
         if !composer_paste && Box::pin(self.handle_sidebar_input''')
-    change('app_event.rs', '    OpenSidebarDocument {', '    RopenFailed(String),\n    OpenSidebarDocument {')
+    change('app_event.rs', '    OpenSidebarDocument {', """    RopenFailed(String),
+    Rdrop(Option<ThreadId>, String, std::io::Result<std::process::Output>),
+    OpenSidebarDocument {""")
+    change('app/event_dispatch.rs', '                    | AppEvent::OpenSidebarDocument { .. }',
+           '                    | AppEvent::Rdrop(..)\n                    | AppEvent::OpenSidebarDocument { .. }')
     change('app/event_dispatch.rs', '            AppEvent::OpenSidebarDocument { backend_id, source, link } => {',
-           '''            AppEvent::RopenFailed(message) => self.chat_widget.add_error_message(message),
-            AppEvent::OpenSidebarDocument { backend_id, source, link } => {''')
+           """            AppEvent::RopenFailed(message) => self.chat_widget.add_error_message(message),
+            AppEvent::Rdrop(thread, text, result) => {
+                tui.rdrop_pending = tui.rdrop_pending.saturating_sub(1);
+                self.finish_drop(thread, text, result);
+            }
+            AppEvent::OpenSidebarDocument { backend_id, source, link } => {""")
+    change('tui.rs', '    pub(crate) link_hover: link_pointer::LinkHover,',
+           '    pub(crate) rdrop_pending: usize,\n    pub(crate) startup_drops: Vec<String>,\n    pub(crate) link_hover: link_pointer::LinkHover,')
+    change('tui.rs', '            link_hover: link_pointer::LinkHover::default(),',
+           '            rdrop_pending: 0,\n            startup_drops: Vec::new(),\n            link_hover: link_pointer::LinkHover::default(),')
+    # Startup editing is deliberately local. Wait for the live composer before
+    # fetching files, and require a fresh submit after attachments are visible.
+    change('startup_draft_input.rs', '                    self.bottom_pane.handle_paste(text);',
+           """                    if crate::app::App::is_mac_drop(&text) {
+                        tui.startup_drops.push(text);
+                    } else {
+                        self.bottom_pane.handle_paste(text);
+                    }""")
+    change('app/startup.rs', 'startup_draft.take_submission_intent() && !startup_session_cancelled;',
+           'startup_draft.take_submission_intent() && !startup_session_cancelled && tui.startup_drops.is_empty();')
+    change('app/startup.rs', '                        if terminal_color_probe_pending',
+           """                        if pending_startup_draft.is_none() && !app.pending_startup_thread_start
+                            && !tui.startup_drops.is_empty() && !app.reconnect.offline
+                            && !app.chat_widget.has_pending_protected_request()
+                            && !app.chat_widget.has_active_view()
+                        {
+                            for text in std::mem::take(&mut tui.startup_drops) {
+                                app.paste_or_drop(tui, text);
+                            }
+                        }
+                        if terminal_color_probe_pending""")
+    change('app.rs', '                    self.chat_widget.handle_paste(pasted);',
+           '                    self.paste_or_drop(tui, pasted);')
+    change('app.rs', '        if self.guard_pending_paste_submission(tui, &event) {', '''        if tui.rdrop_pending > 0 && let TuiEvent::Key(key) = &event
+            && (self.keymap.composer.submit.is_pressed(*key) || self.keymap.composer.queue.is_pressed(*key))
+        {
+            self.chat_widget.show_paste_pending();
+            return Ok(AppRunControl::Continue);
+        }
+        if self.guard_pending_paste_submission(tui, &event) {''')
+    change('chatwidget/interaction.rs', '    pub(crate) fn handle_paste(&mut self, text: String) {',
+           """    pub(crate) fn handle_drop(&mut self, path: &str) {
+        let Ok(quoted) = shlex::try_quote(path) else { return };
+        let before = self.bottom_pane.composer_local_images().len();
+        self.handle_paste(format!("{quoted} "));
+        // Accepted images now have their own session copy. Keep document references.
+        if self.bottom_pane.composer_local_images().len() > before {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub(crate) fn handle_paste(&mut self, text: String) {""")
     change('lib.rs', 'mod sidebar_image;', 'mod sidebar_image;\nmod sidebar_pdf;')
     change('sidebar_image.rs', '    Text(String),',
            '    Text(String),\n    Pdf(Box<crate::sidebar_pdf::SidebarPdf>),')
@@ -573,8 +1153,9 @@ def patch_legacy_view_image(change):
     }''')
 
 
-def patch_terminal(root, change):
-    terminal = (root/'custom_terminal.rs').read_text()
+def patch_terminal(patch):
+    change = patch.change
+    terminal = patch.source('custom_terminal.rs')
     modern = 'let mut images = std::mem::take(&mut frame.image_placements);' in terminal
     if modern:
         change('custom_terminal.rs', '    pub(crate) image_placements: Vec<crate::transcript_image::ImagePlacement>,',

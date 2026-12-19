@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const QUERY_ID: u32 = 0xCD180001;
 const BUDGET: usize = 64 * 1024 * 1024;
+// A tmux server may survive its SSH client for days. Do not carry a
+// terminal's graphics capability or uploaded image IDs into another client.
+static PROBED_CLIENT: AtomicU64 = AtomicU64::new(0);
+static RECHECK: AtomicBool = AtomicBool::new(false);
 static CONFIRMED_CLIENT: AtomicU64 = AtomicU64::new(0);
 static SHOWING: AtomicBool = AtomicBool::new(false);
 static REFRESH: AtomicBool = AtomicBool::new(false);
@@ -96,7 +100,42 @@ mod viewport_tests {
             kind: PlacementKind::Transcript,
             ..next
         };
-        assert!(!cache.retire(context(), &[normal]).is_empty());
+        assert!(!cache.retire(context(), std::slice::from_ref(&normal)).is_empty());
+        cache.frame(dir.path(), std::slice::from_ref(&normal), context());
+        let shifted = Placement { area: Rect::new(0, 2, 2, 1), ..normal };
+        assert!(cache.retire(context(), std::slice::from_ref(&shifted)).is_empty());
+        let (_, motion) = cache.frame(dir.path(), &[shifted], context());
+        let wire = String::from_utf8(motion).unwrap();
+        assert!(wire.contains("a=p,") && !wire.contains("a=t,") && !wire.contains("a=d,"));
+    }
+
+    #[test]
+    fn replay_keeps_only_placement_commands_for_the_same_client_and_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "1111111111111111";
+        asset(dir.path(), key, [255, 0, 0]);
+        let media = [viewport(Rect::new(0, 1, 2, 1), key, None)];
+        let mut cache = Cache::default();
+        let (_, initial) = cache.frame(dir.path(), &media, context());
+        let age = cache.age;
+        let (painted, replay) = cache.frame(dir.path(), &media, context());
+        assert_eq!(painted, media);
+        assert_eq!(age, cache.age);
+        assert!(initial.ends_with(&replay));
+        let text = String::from_utf8(replay).unwrap();
+        assert!(text.contains("a=p,") && !text.contains("a=t,") && !text.contains("a=d,"));
+
+        let offset = Context { y: 1, ..context() };
+        let (_, shifted) = cache.frame(dir.path(), &media, offset);
+        assert_ne!(shifted, text.as_bytes());
+        let other = Context { client: 43, ..offset };
+        let (_, uploaded) = cache.frame(dir.path(), &media, other);
+        assert!(String::from_utf8(uploaded).unwrap().contains("a=t,"));
+        let (_, hidden) = cache.frame(dir.path(), &media, Context { visible: false, ..other });
+        assert!(String::from_utf8(hidden).unwrap().contains("a=d,"));
+        let (_, restored) = cache.frame(dir.path(), &media, other);
+        let text = String::from_utf8(restored).unwrap();
+        assert!(text.contains("a=p,") && !text.contains("a=d,") && !text.contains("a=t,"));
     }
 
     #[test]
@@ -174,9 +213,24 @@ mod viewport_tests {
         assert!(!observe_probe(&response(), None));
         assert!(!observe_probe(b"", Some(context)));
         assert!(!context.confirmed());
+        PROBED_CLIENT.store(context.client, Ordering::Relaxed);
         assert!(observe_probe(&response(), Some(context)));
         assert!(context.confirmed());
-        CONFIRMED_CLIENT.store(0, Ordering::Relaxed);
+        let next = Context { client: context.client + 1, ..context };
+        invalidate_changed_client(Some(next));
+        assert!(!context.confirmed() && !next.confirmed());
+        assert!(!observe_probe(&response(), Some(context)));
+        schedule_recheck(Some(Context { visible: false, ..next }));
+        assert!(!take_recheck());
+        schedule_recheck(Some(next));
+        assert!(take_recheck());
+        assert!(!take_recheck());
+        PROBED_CLIENT.store(next.client, Ordering::Relaxed);
+        schedule_recheck(Some(next));
+        assert!(!take_recheck());
+        assert!(observe_probe(&response(), Some(next)));
+        assert!(next.confirmed());
+        invalidate_changed_client(None);
     }
 }
 
@@ -266,7 +320,12 @@ impl Context {
 }
 
 pub(super) fn probe_query(context: Option<Context>) -> Vec<u8> {
-    let Some(_) = context else { return Vec::new() };
+    let Some(context) = context.filter(|c| c.visible && focused()) else {
+        return Vec::new();
+    };
+    if PROBED_CLIENT.swap(context.client, Ordering::Relaxed) == context.client {
+        return Vec::new();
+    }
     if std::env::var("CODEX_INLINE_MEDIA").ok().as_deref() != Some("1")
         || std::env::var("CODEX_INLINE_PROTOCOL").ok().as_deref() == Some("sixel")
     {
@@ -293,7 +352,11 @@ pub(super) fn observe_probe(buffer: &[u8], context: Option<Context>) -> bool {
     {
         return false;
     }
+    if PROBED_CLIENT.load(Ordering::Relaxed) != context.client {
+        return false;
+    }
     CONFIRMED_CLIENT.store(context.client, Ordering::Relaxed);
+    REFRESH.store(true, Ordering::Relaxed);
     true
 }
 
@@ -339,12 +402,23 @@ fn probe_responses(buffer: &[u8]) -> Vec<(usize, usize, bool)> {
 }
 
 pub(super) fn invalidate_changed_client(context: Option<Context>) {
-    let confirmed = CONFIRMED_CLIENT.load(Ordering::Relaxed);
-    if confirmed != 0 && context.is_none_or(|c| c.client != confirmed) {
-        // A reply from the previous physical terminal cannot establish the
-        // capability or cache contents of a newly attached client.
+    let client = context.map_or(0, |c| c.client);
+    if PROBED_CLIENT.load(Ordering::Relaxed) != client {
         CONFIRMED_CLIENT.store(0, Ordering::Relaxed);
+        PROBED_CLIENT.store(0, Ordering::Relaxed);
     }
+}
+
+pub(super) fn schedule_recheck(context: Option<Context>) {
+    if focused()
+        && context.is_some_and(|c| c.visible && c.client != PROBED_CLIENT.load(Ordering::Relaxed))
+    {
+        RECHECK.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn take_recheck() -> bool {
+    RECHECK.swap(false, Ordering::Acquire)
 }
 
 pub(crate) fn set_wake(callback: impl Fn() + Send + Sync + 'static) {
@@ -361,8 +435,8 @@ pub(crate) fn set_focused(focused: bool) {
 pub(super) fn focused() -> bool {
     FOCUSED.load(Ordering::Relaxed)
 }
-pub(super) fn tick() {
-    if SHOWING.load(Ordering::Relaxed)
+pub(super) fn tick(changed: bool) {
+    if (changed || SHOWING.load(Ordering::Relaxed) || RECHECK.load(Ordering::Acquire))
         && let Some(wake) = WAKE.get()
     {
         REFRESH.store(true, Ordering::Relaxed);
@@ -430,7 +504,7 @@ fn delete(output: &mut Vec<u8>, id: u32, placement: Option<u32>, data: bool) {
 
 struct Asset {
     id: u32,
-    meta: Media,
+    meta: Option<Media>,
     bytes: usize,
     age: u64,
     size: [u32; 2],
@@ -441,12 +515,12 @@ impl Asset {
         let cols = placement.area.width;
         let rows = placement.area.height;
         let [width, height] = self.size;
-        let meta = &self.meta;
         match placement.source {
             Source::Pixels([x, y, w, h]) => {
                 (x.checked_add(w)? <= width && y.checked_add(h)? <= height).then_some([x, y, w, h])
             }
             Source::Cells { left, top } => {
+                let meta = self.meta.as_ref()?;
                 if left + cols > meta.cols || top + rows > meta.rows {
                     return None;
                 }
@@ -472,6 +546,9 @@ pub(super) struct Cache {
     client: u64,
     assets: HashMap<String, Asset>,
     placements: HashMap<(u32, u32), Placement>,
+    // Placement commands only. Replaying an idle frame must never re-upload
+    // pixels or repeat a deletion from a previous frame.
+    display: Vec<u8>,
     next_id: u32,
     age: u64,
     bytes: usize,
@@ -485,6 +562,7 @@ impl Default for Cache {
             client: 0,
             assets: HashMap::new(),
             placements: HashMap::new(),
+            display: Vec::new(),
             next_id: 0xD0000000 | ((std::process::id() & 0xffff) << 12),
             age: 0,
             bytes: 0,
@@ -519,27 +597,31 @@ impl Cache {
         }
         output
     }
-    fn upload(&mut self, directory: &Path, key: &str, output: &mut Vec<u8>) -> Option<()> {
+    fn upload(&mut self, directory: &Path, p: &Placement, output: &mut Vec<u8>) -> Option<()> {
+        let key = p.key.as_str();
         if self.assets.contains_key(key) {
             return Some(());
         }
-        let meta = Media::read(directory, key)?;
-        let jpeg = directory.join(key).join("image.jpg");
-        let direct = jpeg.is_file();
-        let path = if direct {
-            jpeg
+        let data;
+        let (meta, direct, (width, height), image) = if let super::PlacementKind::Draft(png) = &p.kind {
+            let Source::Pixels([_, _, w, h]) = p.source else { return None };
+            (None, false, (w, h), png.as_ref())
         } else {
-            directory.join(key).join("image.png")
+            let meta = Media::read(directory, key)?;
+            let jpeg = directory.join(key).join("image.jpg");
+            let direct = jpeg.is_file();
+            let path = if direct { jpeg } else { directory.join(key).join("image.png") };
+            if path.metadata().ok()?.len() > 32_000_000 {
+                return None;
+            }
+            let size = image::image_dimensions(&path).ok()?;
+            data = std::fs::read(path).ok()?;
+            (Some(meta), direct, size, data.as_slice())
         };
-        if path.metadata().ok()?.len() > 32_000_000 {
-            return None;
-        }
-        let (width, height) = image::image_dimensions(&path).ok()?;
         let bytes = width as usize * height as usize * 4;
         if bytes > BUDGET {
             return None;
         }
-        let image = std::fs::read(path).ok()?;
         while self.bytes + bytes > BUDGET || self.assets.len() >= 64 {
             let oldest = self
                 .assets
@@ -556,7 +638,7 @@ impl Cache {
         }
         let id = self.next_id;
         self.next_id = (self.next_id & 0xfffff000) | ((self.next_id + 1) & 0xfff);
-        transmit(output, id, &image);
+        transmit(output, id, image);
         self.bytes += bytes;
         self.assets.insert(
             key.into(),
@@ -585,6 +667,16 @@ impl Cache {
             self.client = context.client;
         }
         SHOWING.store(!media.is_empty(), Ordering::Relaxed);
+        if context.visible
+            && self.context == Some(context)
+            && self.placements.len() == media.len()
+            && self.placements.iter().all(|(&(_, slot), old)| {
+                media.get((slot - 1) as usize) == Some(old)
+            })
+        {
+            return (media.to_vec(), self.display.clone());
+        }
+        self.display.clear();
         let mut output = Vec::new();
         if !context.visible {
             for &(id, p) in self.placements.keys() {
@@ -595,15 +687,15 @@ impl Cache {
             return (media.to_vec(), output);
         }
         self.age += 1;
-        let mut painted = Vec::new();
-        let mut next = HashMap::new();
-        let mut display = Vec::new();
+        let mut painted = Vec::with_capacity(media.len());
+        let mut next = HashMap::with_capacity(media.len());
+        self.display.reserve(media.len() * 96);
         for (index, p) in media.iter().enumerate() {
             let area = p.area;
             if area.right() > context.width || area.bottom() > context.height {
                 continue;
             }
-            if self.upload(directory, &p.key, &mut output).is_none() {
+            if self.upload(directory, p, &mut output).is_none() {
                 continue;
             }
             let asset = self.assets.get_mut(&p.key).unwrap();
@@ -616,7 +708,7 @@ impl Cache {
             next.insert((id, slot), p.clone());
             // Cursor positioning and graphics must be inside the SAME tmux
             // wrapper. A pane-local CUP outside it is not a client coordinate.
-            passthrough(&mut display, format!(
+            passthrough(&mut self.display, format!(
                 "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={slot},q=2,x={x},y={y},w={w},h={h},c={},r={},C=1\x1b\\\x1b8",
                 context.y + area.y + 1,
                 context.x + area.x + 1,
@@ -627,7 +719,7 @@ impl Cache {
         }
         // Install the replacement before removing the previous placement.
         // In particular, a slow upload must leave the old viewport visible.
-        output.extend_from_slice(&display);
+        output.extend_from_slice(&self.display);
         for &(id, p) in self.placements.keys().filter(|key| !next.contains_key(key)) {
             delete(&mut output, id, Some(p), false);
         }
@@ -647,6 +739,8 @@ impl Cache {
         }
         self.assets.clear();
         self.placements.clear();
+        self.display.clear();
+        self.context = None;
         self.bytes = 0;
         writer.write_all(&output)
     }
