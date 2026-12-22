@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-#!/usr/bin/env bash
 
 set -euo pipefail
 
@@ -22,6 +21,30 @@ backup_and_link() {
 
 	ln -s "${CURRENT_DIR}/${relpath}" "${target_dir}"
 }
+
+link_overleaf_file() {
+	local src="$CURRENT_DIR/codex/skills/overleaf$1" dest="$2"
+	local backup="$HOME/.local/state/dotfiles-backups"
+	[[ "$dest" -ef "$src" ]] && return 0
+	# Keep old copies outside the skill discovery tree.
+	if [[ -e "$dest" || -L "$dest" ]]; then
+		mkdir -p "$backup"
+		mv -T --backup=numbered "$dest" "$backup/${dest##*/}"
+	fi
+	mkdir -p "$(dirname "$dest")"
+	ln -s "$src" "$dest"
+}
+
+if [[ "$OSTYPE" == linux* ]]; then
+	link_overleaf_file "" "$HOME/.codex/skills/overleaf"
+	link_overleaf_file /scripts/overleaf-view "$HOME/.local/bin/overleaf-view"
+elif [[ ${1:-} == --overleaf-only ]]; then
+	echo "The Overleaf desktop requires Linux." >&2
+	exit 1
+fi
+if [[ ${1:-} == --overleaf-only ]]; then
+	exit 0
+fi
 
 echo "[dotfiles] Linking core configs"
 backup_and_link nvim ~/.config

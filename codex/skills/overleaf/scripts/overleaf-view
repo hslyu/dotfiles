@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export PATH="$HOME/.local/bin:$PATH"
+base="$HOME/.local/share/overleaf-view"
+scripts=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+number=${OVERLEAF_DISPLAY_NUM:-168}
+[[ $number =~ ^[0-9]+$ ]] || { echo 'Invalid Overleaf display number.' >&2; exit 1; }
+export DISPLAY=":$number"
+# A new tmux server must not inherit either lock.
+desktop_tmux() {
+    tmux -L "ol$number" -f /dev/null "$@" 8>&- 9>&-
+}
+session=screen
+mkdir -p "$base"
+cd "$base"
+
+# Serialize desktop startup. A viewer keeps its separate lock until it exits.
+exec 9>start.lock
+flock -w 12 9
+exec 8>view.lock
+flock -n 8 || { echo 'Overleaf viewer is in use.' >&2; exit 1; }
+
+# The first window owns X, regardless of the tmux base index.
+desktop=$(desktop_tmux display-message -p -t "$session:^" '#{pane_current_path}' 2>/dev/null || true)
+if [[ -z $desktop ]]; then
+    for tool in tmux Xtigervnc openbox xwininfo xauth mcookie google-chrome; do
+        command -v "$tool" >/dev/null || { echo "Missing Overleaf dependency: $tool" >&2; exit 1; }
+    done
+    if [[ -e /tmp/.X11-unix/X$number || -e /tmp/.X$number-lock ]]; then
+        echo "Display $number is busy. Set OVERLEAF_DISPLAY_NUM to a free number." >&2
+        exit 1
+    fi
+    desktop="$base/desktop"
+    mkdir -p "$desktop"
+    export XAUTHORITY="$desktop/Xauthority"
+    touch "$XAUTHORITY"
+    xauth add "$DISPLAY" . "$(mcookie)"
+    if [[ -S $desktop/rfb ]]; then rm "$desktop/rfb"; fi
+    desktop_tmux new-session -d -s "$session" -c "$desktop" -n screen \
+        -e "DISPLAY=$DISPLAY" \
+        'exec Xtigervnc "$DISPLAY" -auth "$PWD/Xauthority" -nolisten tcp -localhost -rfbport -1 -rfbunixpath "$PWD/rfb" -rfbunixmode 0600 -SecurityTypes None -geometry 1280x840 -depth 24 -NeverShared -DisconnectClients=0 -AcceptCutText=0 -SendCutText=0 >vnc.log 2>&1'
+    for n in {1..50}; do
+        if [[ -S $desktop/rfb ]] && xwininfo -root >/dev/null 2>&1; then break; fi
+        sleep .1
+    done
+fi
+export XAUTHORITY="$desktop/Xauthority"
+if [[ ! -S $desktop/rfb ]] || ! xwininfo -root >/dev/null 2>&1; then
+    echo 'The Overleaf desktop is unavailable.' >&2
+    exit 1
+fi
+for window in wm overleaf; do
+    if desktop_tmux list-windows -t "$session" -F '#{window_name}' | grep -qx "$window"; then
+        continue
+    fi
+    if [[ $window == wm ]]; then
+        command='exec openbox >wm.log 2>&1'
+    else
+        command='google-chrome --user-data-dir="$HOME/.local/share/overleaf-browser" --no-first-run --no-default-browser-check --start-maximized https://www.overleaf.com/project >olchrome.log 2>&1; exit $?'
+    fi
+    desktop_tmux new-window -d -t "$session:" -n "$window" -c "$desktop" \
+        -e "DISPLAY=$DISPLAY" -e "XAUTHORITY=$XAUTHORITY" "$command"
+done
+exec 9>&-
+if [[ ${1:-} == --session ]]; then
+    printf '%s\n' "$desktop"
+    exit 0
+fi
+
+# Only interactive logins need noVNC. Keep npm files outside the checkout.
+if ! cmp -s "$scripts/package-lock.json" package-lock.json ||
+    [[ ! -f node_modules/@novnc/novnc/core/rfb.js || ! -f node_modules/ws/index.js ]]; then
+    cp "$scripts"/package{,-lock}.json .
+    npm ci --ignore-scripts --no-audit --no-fund
+fi
+exec node "$scripts/bridge.cjs" "$desktop/rfb"

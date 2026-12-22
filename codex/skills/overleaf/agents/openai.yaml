@@ -1,0 +1,3 @@
+interface:
+  display_name: "Overleaf"
+  short_description: "Reuse the signed-in Overleaf browser on this server"

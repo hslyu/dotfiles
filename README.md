@@ -186,6 +186,30 @@ dotstable			# Use if you want to use the stable tag
 dotupdate <tag>		# Specify the tag/commit you want to use
 ```
 
+## Overleaf on a headless Linux server
+
+`./symlink.sh` links the Codex skill and the `overleaf-view` launcher.
+To install only those two links, run `./symlink.sh --overleaf-only`.
+The server needs Google Chrome, Python 3, tmux, Openbox, Xtigervnc, xauth,
+xwininfo and util-linux. On Ubuntu the X packages are `openbox`,
+`tigervnc-standalone-server`, `xauth` and `x11-utils`. The login viewer also
+needs Node.js and npm. It installs its pinned dependencies on first use.
+
+For the first sign-in or after expiration, run this on your local computer.
+Replace `my-server` with the SSH destination.
+
+```bash
+server=my-server
+socket=$(ssh "$server" 'printf "%s" "$HOME/.local/share/overleaf-view/web"')
+ssh -t -o ExitOnForwardFailure=yes -L "127.0.0.1:17868:$socket" "$server" .local/bin/overleaf-view
+```
+
+Open <http://127.0.0.1:17868/> on that computer, sign in and press Ctrl+C
+in the terminal to disconnect. Codex can then open Overleaf on demand.
+The browser profile and viewer state stay under `~/.local/share/` on that
+server. If display 168 is occupied, set `OVERLEAF_DISPLAY_NUM` to the same
+free display number for the viewer and Codex.
+
 ## SSH with WezTerm
 If you ssh into a remote server, it won't understand the terminal and the UI will break (like backspace seems to work like space).  
 You need to install `wezterm.terminfo` on the server.
