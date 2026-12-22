@@ -23,6 +23,17 @@ loader.exec_module(m)
 
 
 class RopenTests(unittest.TestCase):
+    def test_transfers_only_probe_control_socket_owners(self):
+        sock = '/tmp/ropen-control-user-' + 'a' * 40 + '.sock'
+        rows = f'tcp pid=11\nunix {sock} pid=12\nunix {sock} pid=13\n'
+        def owner(pid):
+            return dict(pid=pid, uid=os.getuid() + (pid == 13), name='sshd')
+        with patch.object(m.subprocess, 'run', return_value=types.SimpleNamespace(
+                returncode=0, stdout=rows)), patch.object(m, 'process', side_effect=owner) as probe:
+            self.assertEqual([p['pid'] for p, _ in m.listeners(control_only=True)], [12])
+            self.assertEqual([call.args[0] for call in probe.call_args_list], [12, 13])
+            self.assertEqual([p['pid'] for p, _ in m.listeners()], [11, 12])
+
     def test_reset_only_selects_owned_ssh_listeners(self):
         uid = os.getuid()
         rows = [({'pid': 11, 'uid': uid, 'name': 'sshd'}, 'tcp'),

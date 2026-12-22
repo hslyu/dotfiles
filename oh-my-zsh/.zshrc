@@ -158,3 +158,31 @@ alias gpu1="CUDA_VISIBLE_DEVICES=1"
 
 # Launch Antigravity CLI with automatic tool approval (YOLO mode).
 alias agy='agy --dangerously-skip-permissions'
+
+# Route a standalone WezTerm drop to the current directory. Preserve the active
+# paste widget for ordinary text, other shells' paths and command arguments.
+if [[ -n $SSH_CONNECTION && -x $HOME/.local/bin/rdrop ]]; then
+  _rdrop_paste() {
+    local text message rc
+    zle .bracketed-paste text
+    [[ $KEYMAP == vicmd ]] && zle vi-insert
+    if [[ -z $BUFFER && $text == /* && ${#text} -le 65536 ]]; then
+      message=$("$HOME/.local/bin/rdrop" "$text" 2>&1)
+      rc=$?
+      if (( rc != 2 )); then
+        (( rc == 0 )) || message='File drop failed. Check the Mac path and SSH connection.'
+        # Let ZLE redraw below the receipt without submitting a command.
+        zle -I
+        print -r -- "$message" >&2
+        return
+      fi
+    fi
+    zle -U -- "$text"$'\e[201~'
+    zle bracketed-paste
+  }
+  zle -N _rdrop_paste
+  bindkey -M viins '^[[200~' _rdrop_paste
+  bindkey -M emacs '^[[200~' _rdrop_paste
+  bindkey -M vicmd '^[[200~' _rdrop_paste
+  zvm_after_lazy_keybindings_commands+=("bindkey -M vicmd '^[[200~' _rdrop_paste")
+fi

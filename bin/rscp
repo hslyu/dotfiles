@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Copy local files to this host using ropen's automatic reverse SSH tunnel."""
 import argparse
+import os
 from pathlib import Path
 import re
 import runpy
@@ -43,6 +44,28 @@ def quote_remote_path(path):
 
 
 def main():
+    def interrupted(signum, frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+
+    ropen = runpy.run_path(str(Path(__file__).resolve().with_name('ropen')))
+    # rdrop runs in a new private staging directory. Names are data on stdin,
+    # never interpolated into an SSH command or expanded by a remote shell.
+    if sys.argv[1:2] == ['--drop-batch']:
+        with ropen['tunnel']() as (port, identity):
+            command = ropen['transfer_command'](port, identity)
+            target = command.pop()
+            command.append('-oBatchMode=yes')
+            # Mac openrsync lacks -z. Compress text over this batch's SSH connection.
+            text = {'.txt', '.md', '.csv', '.tsv', '.json', '.jsonl', '.log', '.tex', '.py', '.rs', '.svg'}
+            if all(Path(p).suffix.lower() in text for p in sys.argv[2:]):
+                command.append('-oCompression=yes')
+            return subprocess.run([
+                'rsync', '-e', shlex.join(command), '--timeout=45', '--files-from=-',
+                '--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=', '--', target + ':/', '.',
+            ], input=b'\n'.join(map(os.fsencode, sys.argv[2:])), stdout=subprocess.DEVNULL).returncode
+
     parser = argparse.ArgumentParser(
         description='Copy a file from the connected local computer to this host; reverse ports are allocated automatically.',
         epilog="Quote ~/ paths, e.g. rscp '~/Downloads/file.pdf' . or "
@@ -54,12 +77,6 @@ def main():
     args = parser.parse_args()
     source = quote_remote_path(args.local_path)
 
-    def interrupted(signum, frame):
-        raise SystemExit(128 + signum)
-    signal.signal(signal.SIGTERM, interrupted)
-    signal.signal(signal.SIGHUP, interrupted)
-
-    ropen = runpy.run_path(str(Path(__file__).resolve().with_name('ropen')))
     # Always interpret the destination as a path on this host, including ':'.
     destination = args.host_path
     if not destination.startswith('/'):

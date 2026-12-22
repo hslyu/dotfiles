@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Update the shared receiver without relinking unrelated dotfiles.
+set -euo pipefail
+src="$(dirname "${BASH_SOURCE[0]}")/rdrop.rs"
+dest="$HOME/.local/bin"
+export PATH="$PATH:$HOME/.cargo/bin"
+mkdir -p "$dest"
+stage=$(mktemp -d "$dest/.rdrop-build.XXXXXXXX")
+trap 'rm -r -- "$stage"' EXIT
+rustc --edition=2021 --test "$src" -o "$stage/tests"
+"$stage/tests"
+rustc --edition=2021 -Copt-level=s -Clto -Cpanic=abort -Cstrip=symbols \
+    "$src" -o "$stage/rdrop"
+chmod 755 "$stage/rdrop"
+mv -T "$stage/rdrop" "$dest/rdrop"

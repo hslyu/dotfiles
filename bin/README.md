@@ -136,3 +136,57 @@ Quote `~/` paths to prevent the server shell from expanding them; the home
 directory is expanded on the connected computer instead. `-r` copies
 directories. `ROPEN_USER` and `ROPEN_CONTROL` select the local user and connection;
 `ROPEN_PORT` and optional `ROPEN_HOST` still support manually configured tunnels.
+
+## WezTerm file drops on Linux over SSH
+
+Use the Mac connection described above with the default WezTerm
+`quote_dropped_files = "SpacesOnly"`. The patched programs recognize bracketed
+pastes of one or more absolute Mac file paths. This also works inside tmux.
+
+- At an empty Zsh prompt, drop to copy into the working directory. With a
+  command already on the line, the original paste widget inserts its arguments.
+- Drop in Yazi's file list to copy into the current local directory on the server.
+  Changing directories during transfer does not redirect it. Text fields keep
+  their usual paste behavior.
+- Drop in the Codex composer to attach images and insert quoted server paths
+  to other files. The 18-column by 6-row preview strip sits above the text.
+  Move the cursor back to edit an attachment. Small panes and terminals
+  without graphics show editable labels. Documents are
+  temporary copies in `~/.cache/rdrop`. Files older than seven days are removed
+  on a later Codex drop. Keep permanent copies using Zsh or Yazi.
+
+**An ordinary paste of a matching Mac path can also transfer it.** WezTerm
+20240203 delivers the same paste event in both cases. Type a command first
+to insert a literal path in Zsh. Use this only on trusted servers. The helper
+accepts visible files under `/Users/$ROPEN_USER` (default `$USER`), `/Volumes`,
+and temporary macOS capture paths under
+`/var/folders/.../T/TemporaryItems/NSIRD_*` or their `/private` equivalents.
+Inside the Mac user's `Library`, only paths under
+`Library/Caches/ropen/<cache ID>/` are accepted. The ID must be 24 lowercase
+hexadecimal digits. This lets you drop a preview back onto the server.
+Hidden components, traversal, control characters and paths already present
+on Linux bypass the receiver. Drop regular files only, up to 128 in a
+64 KiB paste. Use `rscp -r` for directories.
+
+The Rust helper uses the existing `rscp` tunnel and one rsync session per
+batch. Text-only batches of recognized formats use SSH compression. Mixed
+batches and media use the regular transport. Both ends need rsync.
+A private staging directory
+and hard links prevent unfinished files from appearing under their final
+names. The destination filesystem needs hard link support. Conflicts use
+`name (2).ext`, `name (3).ext` and so on. Source files stay on the Mac.
+
+### Install or update
+
+On a Linux host with Rust installed, the dotfiles installer builds
+`~/.local/bin/rdrop`. With `ropen` and `rscp` already linked, use this command
+from the repository root to test and atomically replace just the receiver.
+
+```bash
+bin/install-rdrop
+```
+
+Receiver changes apply to the next drop. Only rebuild Yazi or Codex when
+their own integration changes, using `bash yazi/install.sh` or
+`codex-update --no-upgrade` respectively. Restart any rebuilt app and open
+a new Zsh prompt after changing its paste widget.

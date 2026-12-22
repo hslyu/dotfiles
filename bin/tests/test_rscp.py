@@ -39,6 +39,16 @@ class RscpTests(unittest.TestCase):
                 self.assertEqual(rscp.main(), status)
             return run.call_args.args[0], [call.args[1] for call in mux.call_args_list]
 
+    def test_drops_share_one_tunnel_and_only_compress_text_batches(self):
+        for files, compress in [(['a.txt', 'b.CSV'], True), (['a.txt', 'b.png'], False)]:
+            command, actions = self.transfer(['--drop-batch', *files])
+            self.assertEqual(actions, ['forward', 'cancel'])
+            self.assertEqual(command[0], 'rsync')
+            self.assertIn('--files-from=-', command)
+            self.assertEqual('-oCompression=yes' in command[2], compress)
+            for name in files:
+                self.assertNotIn(name, command)
+
     def test_file_uses_allocated_port_and_cancels(self):
         command, actions = self.transfer(['~/Downloads/a file.pdf', 'result:name'])
         self.assertEqual(actions, ['forward', 'cancel'])

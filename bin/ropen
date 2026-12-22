@@ -67,7 +67,7 @@ def current_session():
     return ssh_ancestor(os.getpid())
 
 
-def listeners():
+def listeners(*, control_only=False):
     if not Path('/proc').is_dir():
         die('server-side tunnel discovery/reset requires Linux')
     # The sshd privilege separation process hides its sockets from ordinary ss.
@@ -77,6 +77,10 @@ def listeners():
         die('cannot inspect SSH forwarding listeners (sudo -n ss is required)')
     rows = []
     for line in result.stdout.splitlines():
+        # Transfers only need control sockets. Avoid probing /proc for every
+        # listener on a shared host. Reset still enumerates all forwards.
+        if control_only and not CONTROL.search(line):
+            continue
         for pid in {int(p) for p in re.findall(r'pid=(\d+)', line)}:
             p = process(pid)
             if p and p['uid'] == os.getuid() and p['name'] in SSH_NAMES:
@@ -85,7 +89,7 @@ def listeners():
 
 
 def control_socket():
-    rows = listeners()
+    rows = listeners(control_only=True)
     sockets = {}
     for p, line in rows:
         for path in CONTROL.findall(line):

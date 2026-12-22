@@ -63,6 +63,11 @@ if [[ -f "${CURRENT_DIR}/bin/rscp" ]]; then
 	backup_and_link bin/rscp ~/.local/bin
 fi
 
+# Optional Linux receiver for WezTerm file drops.
+if [[ "$OSTYPE" == linux* ]] && { command -v rustc >/dev/null || [[ -x "$HOME/.cargo/bin/rustc" ]]; }; then
+    "$CURRENT_DIR/bin/install-rdrop"
+fi
+
 if [[ -f "${CURRENT_DIR}/conda/.condarc" ]]; then
 	backup_and_link conda/.condarc ~
 fi

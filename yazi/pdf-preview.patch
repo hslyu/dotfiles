@@ -2405,10 +2405,10 @@ index cf04213..7ed9001 100644
  	}
  
 diff --git a/yazi-fm/src/dispatcher.rs b/yazi-fm/src/dispatcher.rs
-index eb46e2b..9929377 100644
+index eb46e2b..83eb422 100644
 --- a/yazi-fm/src/dispatcher.rs
 +++ b/yazi-fm/src/dispatcher.rs
-@@ -1,12 +1,18 @@
+@@ -1,12 +1,19 @@
 -use std::sync::atomic::Ordering;
 +use std::{sync::atomic::Ordering, time::Duration};
  
@@ -2424,12 +2424,13 @@ index eb46e2b..9929377 100644
 +use yazi_proxy::NotifyProxy;
 +use yazi_shared::{
 +	Layer,
++	url::UrlLike,
 +	event::{ActionCow, Event, NEED_RENDER},
 +};
  use yazi_widgets::input::InputMode;
  
  use crate::{Executor, Router, app::App};
-@@ -16,7 +22,9 @@ pub(super) struct Dispatcher<'a> {
+@@ -16,7 +23,9 @@ pub(super) struct Dispatcher<'a> {
  }
  
  impl<'a> Dispatcher<'a> {
@@ -2440,7 +2441,7 @@ index eb46e2b..9929377 100644
  
  	pub(super) fn dispatch(&mut self, event: Event) {
  		let result = match event {
-@@ -73,6 +81,30 @@ impl<'a> Dispatcher<'a> {
+@@ -73,6 +82,30 @@ impl<'a> Dispatcher<'a> {
  	}
  
  	fn dispatch_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
@@ -2471,7 +2472,7 @@ index eb46e2b..9929377 100644
  		let cx = &mut Ctx::active(&mut self.app.core, &mut self.app.term);
  		act!(app:mouse, cx, mouse).map(|_| ())
  	}
-@@ -84,7 +116,11 @@ impl<'a> Dispatcher<'a> {
+@@ -84,18 +117,45 @@ impl<'a> Dispatcher<'a> {
  
  	fn dispatch_focus(&mut self) -> Result<()> {
  		let cx = &mut Ctx::active(&mut self.app.core, &mut self.app.term);
@@ -2484,6 +2485,50 @@ index eb46e2b..9929377 100644
  	}
  
  	fn dispatch_paste(&mut self, str: String) -> Result<()> {
+-		if self.app.core.input.visible {
+-			let input = &mut self.app.core.input;
+-			if input.mode() == InputMode::Insert {
+-				input.type_str(&str)?;
+-			} else if input.mode() == InputMode::Replace {
+-				input.replace_str(&str)?;
+-			}
+-		}
+-		Ok(())
+-	}
++		if self.app.core.input.visible {
++			let input = &mut self.app.core.input;
++			if input.mode() == InputMode::Insert {
++				input.type_str(&str)?;
++			} else if input.mode() == InputMode::Replace {
++				input.replace_str(&str)?;
++			}
++		} else if self.app.core.layer() == Layer::Mgr
++			&& str.starts_with('/')
++			&& str.len() <= 65536
++			&& std::env::var_os("SSH_CONNECTION").is_some()
++			&& self.app.core.mgr.cwd().is_regular()
++			&& let Some(dir) = self.app.core.mgr.cwd().as_local()
++			&& let Some(home) = std::env::var_os("HOME")
++		{
++			let mut cmd = tokio::process::Command::new(std::path::PathBuf::from(home).join(".local/bin/rdrop"));
++			cmd.current_dir(dir).arg(str);
++			tokio::spawn(async move {
++				let result = cmd.output().await;
++				let (level, content) = match result {
++					Ok(out) if out.status.code() == Some(2) => return,
++					Ok(out) if out.status.success() =>
++						(MessageLevel::Info, String::from_utf8_lossy(&out.stdout).trim().to_owned()),
++					Ok(_) => (MessageLevel::Error, "Could not receive files from Mac".into()),
++					Err(e) => (MessageLevel::Error, e.to_string()),
++				};
++				NotifyProxy::push(MessageOpt {
++					title: "File drop".into(), content, level, timeout: Duration::from_secs(3),
++				});
++			});
++		}
++		Ok(())
++	}
+ }
 diff --git a/yazi-fm/src/signals.rs b/yazi-fm/src/signals.rs
 index b01d1a7..d96a9e9 100644
 --- a/yazi-fm/src/signals.rs
