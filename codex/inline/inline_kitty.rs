@@ -180,10 +180,9 @@ mod viewport_tests {
         assert!(!cache.retire(context(), &[original]).is_empty());
     }
 
-    #[test]
-    fn cached_graphics_requires_tmux_wezterm_identity_and_graphics_reply() {
-        let mut fields = [
-            "xterm(390)",
+    fn tmux_fields() -> [&'static str; 20] {
+        [
+            "WezTerm 20240203-110809-5046fc22",
             "1",
             "0",
             "1",
@@ -203,12 +202,50 @@ mod viewport_tests {
             "1",
             "focused",
             "on",
-        ];
+        ]
+    }
+
+    #[test]
+    fn app_blur_preserves_placements_but_hidden_panes_retire_them_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "1111111111111111";
+        asset(dir.path(), key, [255, 0, 0]);
+        let media = [viewport(Rect::new(0, 1, 2, 1), key, None)];
+        let mut fields = tmux_fields();
+        let (active, focused) = Context::parse(&fields).unwrap();
+        assert!(focused);
+        let mut cache = Cache::default();
+        let (_, first) = cache.frame(dir.path(), &media, active);
+        fields[18] = "attached,UTF-8";
+        let (blurred, focused) = Context::parse(&fields).unwrap();
+        assert!(!focused);
+        assert_eq!(active, blurred);
+        assert!(cache.retire(blurred, &media).is_empty());
+        let (_, replay) = cache.frame(dir.path(), &media, blurred);
+        assert!(first.ends_with(&replay));
+        assert!(String::from_utf8_lossy(&replay).contains("a=p,"));
+        for (index, value) in [(3, "0"), (4, "1"), (17, "0")] {
+            let mut hidden = fields;
+            hidden[index] = value;
+            let (hidden, _) = Context::parse(&hidden).unwrap();
+            assert!(!hidden.visible);
+            let (_, removed) = cache.frame(dir.path(), &media, hidden);
+            assert!(String::from_utf8_lossy(&removed).contains("a=d,"));
+            assert!(cache.frame(dir.path(), &media, hidden).1.is_empty());
+            assert_eq!(cache.frame(dir.path(), &media, active).1, replay);
+        }
+    }
+
+    #[test]
+    fn cached_graphics_requires_tmux_wezterm_identity_and_graphics_reply() {
+        let mut fields = tmux_fields();
+        fields[0] = "xterm(390)";
         assert!(Context::parse(&fields).is_none());
         fields[0] = "";
         assert!(Context::parse(&fields).is_none());
         fields[0] = "WezTerm 20240203-110809-5046fc22";
-        let context = Context::parse(&fields).unwrap();
+        let (context, focused) = Context::parse(&fields).unwrap();
+        assert!(focused);
         CONFIRMED_CLIENT.store(0, Ordering::Relaxed);
         assert!(!observe_probe(&response(), None));
         assert!(!observe_probe(b"", Some(context)));
@@ -238,7 +275,7 @@ impl Context {
     // Fail closed for ambiguous client coordinates (multiple clients, zoomed
     // viewports, linked windows, or disabled passthrough). Native SIXEL remains
     // available in those cases. pane_top already includes a top pane border.
-    pub(super) fn parse(fields: &[&str]) -> Option<Self> {
+    pub(super) fn parse(fields: &[&str]) -> Option<(Self, bool)> {
         let [
             term_type,
             attached,
@@ -301,17 +338,18 @@ impl Context {
         }
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (tty, pid).hash(&mut hash);
-        Some(Self {
+        // An obscuring macOS window changes keyboard focus, not the pane's
+        // location or visibility. Keep focus out of the placement cache key.
+        let focused = client_flags.split(',').any(|flag| flag == "focused");
+        let context = Self {
             client: hash.finish().max(1),
             x,
             y,
             width,
             height,
-            visible: *active == "1"
-                && *in_mode == "0"
-                && *pane_active == "1"
-                && client_flags.split(',').any(|flag| flag == "focused"),
-        })
+            visible: *active == "1" && *in_mode == "0" && *pane_active == "1",
+        };
+        Some((context, focused))
     }
 
     pub(super) fn confirmed(self) -> bool {
@@ -426,20 +464,20 @@ pub(crate) fn set_wake(callback: impl Fn() + Send + Sync + 'static) {
 }
 pub(crate) fn set_focused(focused: bool) {
     FOCUSED.store(focused, Ordering::Relaxed);
-    // Returning focus is drawn once the observer has fresh pane coordinates.
-    // An immediate wake would commit a blank image frame from stale visibility.
-    if !focused && let Some(wake) = WAKE.get() {
-        wake();
-    }
 }
-pub(super) fn focused() -> bool {
+fn focused() -> bool {
     FOCUSED.load(Ordering::Relaxed)
 }
-pub(super) fn tick(changed: bool) {
-    if (changed || SHOWING.load(Ordering::Relaxed) || RECHECK.load(Ordering::Acquire))
+pub(super) fn tick(changed: bool, focus_event: bool, foreground: bool) {
+    // A deferred frame still needs a wake on blur. Only replay unchanged
+    // placements for the foreground pane, including on focus return.
+    let refresh = foreground && SHOWING.load(Ordering::Relaxed);
+    if (changed || focus_event || refresh || RECHECK.load(Ordering::Acquire))
         && let Some(wake) = WAKE.get()
     {
-        REFRESH.store(true, Ordering::Relaxed);
+        if refresh {
+            REFRESH.store(true, Ordering::Relaxed);
+        }
         wake();
     }
 }

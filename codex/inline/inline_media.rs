@@ -16,21 +16,19 @@ pub(crate) use kitty::{filter_probe, set_wake, take_recheck};
 static OBSERVER: OnceLock<GeometryObserver> = OnceLock::new();
 
 pub(crate) fn set_focused(focused: bool) {
-    // Mark the snapshot stale before a focus callback can request a frame.
+    // Both app switches and tmux window changes send FocusLost. Wait for
+    // fresh pane coordinates before retiring or replaying any placements.
+    kitty::set_focused(focused);
     if let Some(observer) = OBSERVER.get() {
         let mut state = observer.state.lock().unwrap_or_else(|e| e.into_inner());
         state.requested = state.requested.wrapping_add(1);
         drop(state);
-        kitty::set_focused(focused);
         let _ = observer.refresh.try_send(());
-    } else {
-        kitty::set_focused(focused);
     }
 }
 
 pub(crate) fn defer_focus_frame() -> bool {
     ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-        && kitty::focused()
         && OBSERVER.get().is_some_and(|observer| {
             let state = observer.state.lock().unwrap_or_else(|e| e.into_inner());
             state.geometry.cached() && state.requested != state.ready
@@ -893,20 +891,23 @@ struct GeometryObserver {
 
 struct GeometrySnapshot {
     geometry: Geometry,
+    client_focused: bool,
     requested: u64,
     ready: u64,
 }
 
 impl GeometryObserver {
     fn new() -> Self {
-        let initial = tmux_geometry().unwrap_or(Geometry {
+        let fallback = Geometry {
             cell: environment_cell(),
             awaiting_identity: false,
             tmux: true,
             kitty: None,
-        });
+        };
+        let (initial, client_focused) = tmux_geometry().unwrap_or((fallback, false));
         let state = Arc::new(Mutex::new(GeometrySnapshot {
             geometry: initial,
+            client_focused,
             requested: 0,
             ready: 0,
         }));
@@ -925,12 +926,8 @@ impl GeometryObserver {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .requested;
-                    let mut next = tmux_geometry().unwrap_or(Geometry {
-                        cell: None,
-                        tmux: true,
-                        awaiting_identity: false,
-                        kitty: None,
-                    });
+                    let (mut next, client_focused) = tmux_geometry()
+                        .unwrap_or((Geometry { cell: None, ..fallback }, false));
                     // tmux can report SIXEL before its terminal identity reply.
                     // Keep layout and text live, but avoid installing a transient
                     // native image layer. Unknown terminals still get a fallback.
@@ -946,23 +943,26 @@ impl GeometryObserver {
                     }
                     kitty::invalidate_changed_client(next.kitty);
                     let changed = state.geometry != next;
+                    let focus_event = state.ready != request;
                     state.geometry = next;
+                    state.client_focused = client_focused;
                     state.ready = request;
                     drop(state);
                     if ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-                        kitty::schedule_recheck(next.kitty);
-                        kitty::tick(changed);
+                        let foreground = client_focused && next.kitty.is_some_and(|c| c.visible);
+                        if foreground {
+                            kitty::schedule_recheck(next.kitty);
+                        }
+                        kitty::tick(changed, focus_event, foreground);
                     }
                 }
             });
         Self { state, refresh }
     }
 
-    fn snapshot(&self) -> Geometry {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .geometry
+    fn snapshot(&self) -> (Geometry, bool) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.geometry, state.client_focused)
     }
 }
 
@@ -973,7 +973,10 @@ impl Geometry {
 }
 
 pub(crate) fn probe_query() -> Vec<u8> {
-    kitty::probe_query(geometry().kitty)
+    let Some((geometry, true)) = tmux_snapshot() else {
+        return Vec::new();
+    };
+    kitty::probe_query(geometry.kitty)
 }
 pub(crate) fn observe_probe(bytes: &[u8]) -> bool {
     kitty::observe_probe(bytes, geometry().kitty)
@@ -1030,7 +1033,7 @@ fn tmux_output(args: &[&str]) -> Option<std::process::Output> {
     child.wait_with_output().ok()
 }
 
-fn tmux_geometry() -> Option<Geometry> {
+fn tmux_geometry() -> Option<(Geometry, bool)> {
     let pane = std::env::var("TMUX_PANE").ok()?;
     if !pane.starts_with('%') || pane.len() < 2 || !pane[1..].bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1052,24 +1055,27 @@ fn tmux_geometry() -> Option<Geometry> {
     }
     let cell = [parts[0].parse().ok()?, parts[1].parse().ok()?];
     let native = parts[2] == "1" && parts[3].split(',').any(|f| f == "sixel");
-    let kitty = kitty::Context::parse(&parts[4..]);
-    Some(Geometry {
+    let (kitty, client_focused) = kitty::Context::parse(&parts[4..])
+        .map_or((None, false), |(context, focused)| (Some(context), focused));
+    let geometry = Geometry {
         cell: ((native || kitty.is_some()) && inline_raster::valid_cell(cell)).then_some(cell),
         tmux: true,
         awaiting_identity: parts[4].is_empty() && parts[5] == "1",
         kitty,
-    })
+    };
+    Some((geometry, client_focused))
+}
+
+fn tmux_snapshot() -> Option<(Geometry, bool)> {
+    std::env::var_os("TMUX")
+        .is_some_and(|s| !s.is_empty())
+        .then(|| OBSERVER.get_or_init(GeometryObserver::new).snapshot())
 }
 
 pub(crate) fn geometry() -> Geometry {
-    let tmux = std::env::var_os("TMUX").is_some_and(|s| !s.is_empty());
-    if tmux {
+    if let Some((geometry, _)) = tmux_snapshot() {
         // Query tmux in the observer: its pane ioctl can keep stale pixels
         // after reattach. Drawing reads only the latest in-memory snapshot.
-        let mut geometry = OBSERVER.get_or_init(GeometryObserver::new).snapshot();
-        if let Some(context) = &mut geometry.kitty {
-            context.visible &= kitty::focused();
-        }
         return geometry;
     }
     let cell = crossterm::terminal::window_size()
@@ -1079,7 +1085,7 @@ pub(crate) fn geometry() -> Geometry {
         .or(Some([8, 16]));
     Geometry {
         cell,
-        tmux,
+        tmux: false,
         awaiting_identity: false,
         kitty: None,
     }

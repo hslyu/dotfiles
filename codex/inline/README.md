@@ -145,6 +145,20 @@ This avoids repeated transcript wrapping and intermediate frames during the
 slide. Local terminals retain the configured animation preference. Mouse
 selection, wheel events, and other animations use their existing behavior.
 
+When another app takes focus, the active tmux pane keeps its WezTerm
+formulas and images. Idle placement refreshes pause until focus returns.
+Switching tmux windows or panes still clears the old pane's placements.
+The same client can restore them without uploading the pixels again.
+
+To test focus changes on Linux with tmux 3.6a, Python `pexpect` and the math
+dependencies above, run the following from the repository root. The test
+uses a private tmux socket, a temporary Codex home and a simulated WezTerm
+client. Pass the patched CLI binary directly.
+
+```sh
+python3 codex/test_focus.py ~/.cache/codex-inline/active/codex-0.179.0
+```
+
 Run `python3 codex/test_release.py` from the repository root to check the
 build profile, binary lookup, cache separation and sidebar patch. Deployment
 runs these checks and the launcher tests in the release checkout. Its SSH
