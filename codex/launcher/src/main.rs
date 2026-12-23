@@ -138,10 +138,23 @@ impl Launcher {
     }
 
     fn patched(&self, history: bool) -> Option<PathBuf> {
-        let link = self
-            .cache
-            .join("active")
-            .join(format!("codex-{}", self.version));
+        let active = self.cache.join("active");
+        // A global npm command can replace the package before our build completes.
+        // Only follow the release explicitly selected by a successful update.
+        if let Ok(target) = active.join("current").read_link()
+            && let Some(version) = target.to_str().and_then(|s| s.strip_prefix("codex-"))
+            && !version.contains('/')
+            && let Some(bin) = runtime(&active.join(&target), version, history)
+        {
+            if version != self.version {
+                eprintln!(
+                    "[codex-inline] Using verified Codex {version} (npm {}). Run codex-update --no-upgrade to retry.",
+                    self.version
+                );
+            }
+            return Some(bin);
+        }
+        let link = active.join(format!("codex-{}", self.version));
         if let Some(bin) = runtime(&link, &self.version, history) {
             return Some(bin);
         }
@@ -284,7 +297,23 @@ impl Launcher {
                     .is_some_and(|s| *s == "--account" || s.starts_with("--account=")),
             "Use codex --account to choose a different login."
         );
+        let mut required = Vec::new();
         let (mut name, args) = match args.as_slice() {
+            ["--with-app", apps, rest @ ..] => {
+                ensure!(
+                    shortcut.is_none(),
+                    "Use codex --with-app without an account shortcut."
+                );
+                required = apps.split(',').map(str::trim).collect();
+                ensure!(
+                    required
+                        .iter()
+                        .all(|s| !s.is_empty() && !s.starts_with('-')),
+                    "Usage: codex --with-app APP[,APP...] [COMMAND]"
+                );
+                (Some("auto"), rest)
+            }
+            ["--with-app"] => bail!("Usage: codex --with-app APP[,APP...] [COMMAND]"),
             ["accounts", rest @ ..] => return self.accounts(rest).await,
             ["chats", rest @ ..] => return self.chats(rest, shared).await,
             ["--account", account, rest @ ..] => (Some(*account), rest),
@@ -320,6 +349,11 @@ impl Launcher {
             ensure!(mode.auto, "Choose a named account for this command.");
         }
         let account = match name {
+            Some("auto") if !required.is_empty() => {
+                let (dir, label) = self.best_with_apps(&required).await?;
+                eprintln!("[codex] Account: {label}");
+                dir
+            }
             Some(selector) => self.select(selector, args).await?,
             None => inherited.unwrap_or_else(|| self.root.clone()),
         };
@@ -380,6 +414,46 @@ async fn tmux_cell() -> Option<(String, String)> {
         && valid(width)
         && valid(height))
     .then(|| (width.to_string(), height.to_string()))
+}
+
+#[test]
+fn verified_runtime_survives_npm_change_and_checks_its_own_package() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let launcher = Launcher {
+        cache: tmp.path().to_owned(),
+        version: "0.181.0".into(),
+        ..Launcher::new()?
+    };
+    let active = launcher.cache.join("active");
+    fs::create_dir(&active)?;
+    for version in ["0.180.0", "0.181.0"] {
+        let root = launcher.cache.join(version);
+        fs::create_dir_all(root.join("bin"))?;
+        fs::write(
+            root.join("codex-package.json"),
+            serde_json::json!({"version": version}).to_string(),
+        )?;
+        for file in ["codex", "codex-code-mode-host"] {
+            let path = root.join("bin").join(file);
+            fs::write(&path, "")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::write(root.join("shared-history"), "")?;
+        symlink(
+            root.join("bin/codex"),
+            active.join(format!("codex-{version}")),
+        )?;
+    }
+    let old = launcher.cache.join("0.180.0");
+    let new = launcher.cache.join("0.181.0/bin/codex");
+    symlink("codex-0.180.0", active.join("current"))?;
+    assert_eq!(launcher.patched(true), Some(old.join("bin/codex")));
+    fs::remove_file(old.join("shared-history"))?;
+    assert_eq!(launcher.patched(true), Some(new.clone()));
+    assert_eq!(launcher.patched(false), Some(old.join("bin/codex")));
+    fs::remove_file(old.join("bin/codex-code-mode-host"))?;
+    assert_eq!(launcher.patched(false), Some(new));
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]

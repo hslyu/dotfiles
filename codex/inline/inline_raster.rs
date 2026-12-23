@@ -29,21 +29,40 @@ pub fn cache_directory() -> PathBuf {
         .join("codex-inline/render")
 }
 
-pub fn local_path(source: &str, cwd: &Path) -> Option<PathBuf> {
-    let path = if source.starts_with("file:") {
-        url::Url::parse(source).ok()?.to_file_path().ok()?
-    } else if url::Url::parse(source).is_ok() {
-        return None;
-    } else if source == "~" {
-        dirs::home_dir()?
-    } else if let Some(rest) = source.strip_prefix("~/") {
-        dirs::home_dir()?.join(rest)
-    } else {
-        cwd.join(source)
-    };
-    let path = path.canonicalize().ok()?;
-    let stat = path.metadata().ok()?;
-    (stat.is_file() && stat.len() <= 32_000_000).then_some(path)
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct LocalImage {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl LocalImage {
+    pub fn resolve(source: &str, cwd: &Path) -> Option<Self> {
+        if source.len() > 8192 {
+            return None;
+        }
+        let path = if source.starts_with("file:") {
+            url::Url::parse(source).ok()?.to_file_path().ok()?
+        } else if url::Url::parse(source).is_ok() {
+            return None;
+        } else if source == "~" {
+            dirs::home_dir()?
+        } else if let Some(rest) = source.strip_prefix("~/") {
+            dirs::home_dir()?.join(rest)
+        } else {
+            cwd.join(source)
+        };
+        let path = path.canonicalize().ok()?;
+        let stat = path.metadata().ok()?;
+        if !stat.is_file() || stat.len() > 32_000_000 {
+            return None;
+        }
+        Some(Self {
+            path,
+            modified: stat.modified().ok()?,
+            len: stat.len(),
+        })
+    }
 }
 
 fn read_image(path: &Path) -> Option<RgbImage> {
@@ -94,132 +113,96 @@ impl Metadata {
     }
 }
 
-pub fn prepare_image(source: &str, cwd: &Path, cols: u16, cell: CellSize) -> Option<Metadata> {
-    prepare_image_in(source, cwd, cols, cell, &cache_directory())
-}
+impl LocalImage {
+    // WezTerm and the PDF painter can use the original JPEG if EXIF needs no rotation.
+    fn direct_dimensions(&self) -> Option<(u32, u32)> {
+        let reader = ImageReader::open(&self.path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
+        if reader.format() != Some(image::ImageFormat::Jpeg) {
+            return None;
+        }
+        let mut decoder = reader.into_decoder().ok()?;
+        (decoder.orientation().ok()? == image::metadata::Orientation::NoTransforms)
+            .then(|| decoder.dimensions())
+    }
 
-// WezTerm's f=100 decoder sniffs the encoded format, including JPEG. Keep
-// original JPEG bytes: decoding/resizing/re-encoding them as PNG is slower,
-// larger, and unnecessary for a client that scales cached images itself.
-pub fn prepare_cached_image(
-    source: &str,
-    cwd: &Path,
-    cols: u16,
-    cell: CellSize,
-) -> Option<Metadata> {
-    prepare_cached_image_in(source, cwd, cols, cell, &cache_directory())
-}
-fn prepare_cached_image_in(
-    source: &str,
-    cwd: &Path,
-    cols: u16,
-    cell: CellSize,
-    cache: &Path,
-) -> Option<Metadata> {
-    if !valid_cell(cell) || !(28..=240).contains(&cols) {
-        return None;
-    }
-    let path = local_path(source, cwd)?;
-    let reader = ImageReader::open(&path).ok()?.with_guessed_format().ok()?;
-    if reader.format() != Some(image::ImageFormat::Jpeg) {
-        return prepare_image_in(source, cwd, cols, cell, cache);
-    }
-    let mut decoder = reader.into_decoder().ok()?;
-    if decoder.orientation().ok()? != image::metadata::Orientation::NoTransforms {
-        return prepare_image_in(source, cwd, cols, cell, cache);
-    }
-    let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return None;
-    }
-    let stat = path.metadata().ok()?;
-    if stat.len() > 20_000_000 {
-        return prepare_image_in(source, cwd, cols, cell, cache);
-    }
-    let key = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "jpeg-direct-v1:{path:?}:{:?}:{}:{cols}:{cell:?}",
-                stat.modified().ok()?,
-                stat.len()
-            )
-            .as_bytes()
-        )
-    )[..16]
-        .to_string();
-    if let Some(meta) = Metadata::read(cache, &key) {
-        return Some(meta);
-    }
-    let scale = 0.7_f64
-        .min(f64::from(cols) * f64::from(cell[0]) / f64::from(width))
-        .min(30.0 * f64::from(cell[1]) / f64::from(height));
-    let meta = Metadata {
-        key,
-        cols: ((f64::from(width) * scale).round().max(1.0) as u32).div_ceil(u32::from(cell[0]))
-            as u16,
-        rows: ((f64::from(height) * scale).round().max(1.0) as u32).div_ceil(u32::from(cell[1]))
-            as u16,
-        cell,
-    };
-    let directory = cache.join(&meta.key);
-    std::fs::create_dir_all(&directory).ok()?;
-    let mut encoded = tempfile::NamedTempFile::new_in(&directory).ok()?;
-    std::io::copy(&mut std::fs::File::open(path).ok()?, &mut encoded).ok()?;
-    encoded.persist(directory.join("image.jpg")).ok()?;
-    meta.publish(&directory)?;
-    Some(meta)
-}
+    pub fn prepare(&self, cols: u16, cell: CellSize, direct: bool) -> Option<Metadata> {
+        if !valid_cell(cell) || !(28..=240).contains(&cols) {
+            return None;
+        }
+        let cache = cache_directory();
+        let jpeg = if direct && self.len <= 20_000_000 {
+            self.direct_dimensions()
+        } else {
+            None
+        };
+        let (version, file) = if jpeg.is_some() {
+            ("jpeg-direct-v1", "image.jpg")
+        } else {
+            ("rust-v1", "image.png")
+        };
+        let identity = format!(
+            "{version}:{:?}:{:?}:{}:{cols}:{cell:?}",
+            self.path, self.modified, self.len
+        );
+        let key = format!("{:x}", Sha256::digest(identity.as_bytes()))[..16].to_owned();
+        let directory = cache.join(&key);
+        let output = directory.join(file);
+        if let Some(meta) = Metadata::read(&cache, &key)
+            && output.is_file()
+        {
+            return Some(meta);
+        }
 
-fn prepare_image_in(
-    source: &str,
-    cwd: &Path,
-    cols: u16,
-    cell: CellSize,
-    cache: &Path,
-) -> Option<Metadata> {
-    if !valid_cell(cell) || !(28..=240).contains(&cols) || source.len() > 8192 {
-        return None;
+        let (image, (w, h)) = if let Some(dimensions) = jpeg {
+            (None, dimensions)
+        } else {
+            let image = read_image(&self.path)?;
+            let dimensions = image.dimensions();
+            (Some(image), dimensions)
+        };
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
+            return None;
+        }
+        let scale = 0.7_f64
+            .min(f64::from(cols) * f64::from(cell[0]) / f64::from(w))
+            .min(30.0 * f64::from(cell[1]) / f64::from(h));
+        let width = (f64::from(w) * scale).round().max(1.0) as u32;
+        let height = (f64::from(h) * scale).round().max(1.0) as u32;
+        let meta = Metadata {
+            key,
+            cols: width.div_ceil(u32::from(cell[0])) as u16,
+            rows: height.div_ceil(u32::from(cell[1])) as u16,
+            cell,
+        };
+        std::fs::create_dir_all(&directory).ok()?;
+        let mut encoded = tempfile::NamedTempFile::new_in(&directory).ok()?;
+        if let Some(image) = image {
+            let image = image::imageops::resize(
+                &image,
+                width,
+                height,
+                image::imageops::FilterType::Lanczos3,
+            );
+            let mut canvas = RgbImage::from_pixel(
+                u32::from(meta.cols) * u32::from(cell[0]),
+                u32::from(meta.rows) * u32::from(cell[1]),
+                Rgb([255; 3]),
+            );
+            let y = (canvas.height() - height) / 2;
+            image::imageops::replace(&mut canvas, &image, 0, i64::from(y));
+            canvas
+                .write_to(&mut encoded, image::ImageFormat::Png)
+                .ok()?;
+        } else {
+            std::io::copy(&mut std::fs::File::open(&self.path).ok()?, &mut encoded).ok()?;
+        }
+        encoded.persist(output).ok()?;
+        meta.publish(&directory)?;
+        Some(meta)
     }
-    let path = local_path(source, cwd)?;
-    let stat = path.metadata().ok()?;
-    let identity = format!(
-        "rust-v1:{path:?}:{:?}:{}:{cols}:{cell:?}",
-        stat.modified().ok()?,
-        stat.len()
-    );
-    let key = format!("{:x}", Sha256::digest(identity.as_bytes()))[..16].to_string();
-    if let Some(meta) = Metadata::read(cache, &key) {
-        return Some(meta);
-    }
-    let image = read_image(&path)?;
-    let scale = 0.7_f64
-        .min(f64::from(cols) * f64::from(cell[0]) / f64::from(image.width()))
-        .min(30.0 * f64::from(cell[1]) / f64::from(image.height()));
-    let width = (f64::from(image.width()) * scale).round().max(1.0) as u32;
-    let height = (f64::from(image.height()) * scale).round().max(1.0) as u32;
-    let image =
-        image::imageops::resize(&image, width, height, image::imageops::FilterType::Lanczos3);
-    let meta = Metadata {
-        key,
-        cols: width.div_ceil(u32::from(cell[0])) as u16,
-        rows: height.div_ceil(u32::from(cell[1])) as u16,
-        cell,
-    };
-    let mut canvas = RgbImage::from_pixel(
-        u32::from(meta.cols) * u32::from(cell[0]),
-        u32::from(meta.rows) * u32::from(cell[1]),
-        Rgb([255; 3]),
-    );
-    let y = (canvas.height() - height) / 2;
-    image::imageops::replace(&mut canvas, &image, 0, i64::from(y));
-    let directory = cache.join(&meta.key);
-    std::fs::create_dir_all(&directory).ok()?;
-    let mut png = tempfile::NamedTempFile::new_in(&directory).ok()?;
-    canvas.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    png.persist(directory.join("image.png")).ok()?;
-    meta.publish(&directory)?;
-    Some(meta)
 }
 
 /// A bounded page/image viewport. Pan coordinates cover 0..=1000 of the overflow.

@@ -12,8 +12,11 @@ codex-update --no-upgrade
 codex-update --launchers-only
 ```
 
-The updater downloads the requested npm release (`--version VERSION` is optional),
-builds or reuses the matching patched Codex, and restores the launcher.
+The updater installs the requested npm release (`--version VERSION` is optional)
+in a temporary prefix. It verifies the patched CLI and runtime before moving
+the tested npm package into place. It restores the previous package if
+activation raises an error. Fresh builds run the focused TUI regression tests.
+An already verified matching release can be reused.
 The [Rust launcher](../launcher) selects the account and checks the local
 runtime. With a matching installed runtime, startup
 and account queries run directly in Rust. The original npm entry point remains
@@ -26,7 +29,9 @@ configured model stays pinned. Explicit command-line overrides and saved
 session settings still take precedence.
 Launching a session only checks the cache; builds run through the updater.
 The last installed build remains active while sources are edited or rebuilt.
-Each build applies a fixed source snapshot. The updater activates it only after
+Each build applies a fixed source snapshot in a temporary checkout. Build logs
+and the Cargo cache survive cleanup. If patching or compilation fails, the updater
+keeps the installed launcher and its helpers. It activates a new build only after
 placing the patched CLI and the matching npm runtime, including
 `codex-code-mode-host`, in the same versioned package. The native CLI remains
 available as `codex-native`.
@@ -83,6 +88,35 @@ side chats across logins. Open a side chat to read its messages. They stay
 separate from the main conversation's model context. Use `codex resume --include-non-interactive`
 to include background and scripted sessions.
 
+### Side chat model and reasoning
+
+In the patched Codex 0.179.0 and 0.180.0 CLIs, open `/side` with no prompt and type
+`/model` in the side chat to choose a model and reasoning level before the
+first question. The main conversation and shared defaults keep their settings.
+Side chats support models with Standard access and exclude Persistent mode.
+
+* Use `/model gpt-6.2-sol --reasoning=low` to set both when the model is available.
+* Use `/model --reasoning=medium` to keep the current model.
+
+In both the main and side chats, `Alt+.` increases reasoning one level at a
+time. At the highest shortcut level it selects the next model in `/model`
+order at its lowest level. `Alt+,` reverses those steps. For example, if the
+next model offers Low, pressing `Alt+.` at Max selects that model at Low,
+and pressing `Alt+,` returns to Max on the previous model. The shortcuts
+stop at the ends of the list and skip Ultra and Persistent. Use the picker
+to select Ultra. Each change applies to the focused conversation.
+
+A new side chat normally inherits the main conversation's model and effort.
+`/side <question>` sends the question immediately. Changes made afterward
+apply to future turns in that side chat.
+
+Run the isolation test with a private tmux session and a local mock provider
+from the repository root.
+
+```sh
+python3 codex/test_side_reasoning.py ~/.cache/codex-inline/active/codex-0.179.0
+```
+
 ### Shared settings
 
 On each host, edit `~/.codex/config.toml` or change preferences in any
@@ -104,10 +138,39 @@ you want to bring over. Both `codex accounts add` and
 `codex --account NAME login --device-auth` link new accounts automatically.
 Existing conversations can restore their own saved permissions on resume.
 
+### Selecting a login by app
+
+Use the launcher to check which apps are available to each login. With
+shared history enabled, you can start a session or resume a chat using
+the login with the most remaining usage among the matching accounts.
+
+```sh
+codex accounts apps
+codex --with-app gmail
+codex --with-app gmail resume
+codex --with-app 'Gmail,Google Drive' resume --last
+```
+
+Put `--with-app` first. Use the names shown by `codex accounts apps`.
+Matching ignores ASCII case and requires all listed apps to have enabled,
+callable tools. A failed check excludes that login. If none qualifies, the
+launcher stops. A plain `codex` launch keeps the usual quota selection.
+Check the chosen login when the accounts have access to different mailboxes.
+
+Each login keeps its own app connections and plugin cache. Listing apps skips
+quota requests. When selecting a login with `--with-app`, the launcher skips
+app discovery for logins without confirmed capacity. It checks the Codex
+runtime with `app/installed` and leaves authorization
+unchanged. Apps can still require renewed consent when used. Local skills
+are shared separately. On Linux, `./symlink.sh --overleaf-only` links the
+Overleaf skill and viewer for all managed logins on the same Unix account.
+Overleaf uses its dedicated browser profile and needs no app filter.
+
 ### Login selection
 
-With shared history enabled, each interactive `codex` launch checks all
-logins in parallel and selects the one with the highest remaining percentage.
+With shared history enabled, each interactive `codex` launch checks up to
+eight logins at a time and selects the one with the highest remaining percentage.
+Listing chats across accounts uses the same concurrency limit.
 For each login the launcher uses the lowest percentage across all reported
 windows. For example, 99% left over five hours and 51% left over seven days
 counts as 51%. Ties favor the default login, then local names in sorted order.
@@ -156,14 +219,18 @@ uses a private tmux socket, a temporary Codex home and a simulated WezTerm
 client. Pass the patched CLI binary directly.
 
 ```sh
-python3 codex/test_focus.py ~/.cache/codex-inline/active/codex-0.179.0
+binary="${XDG_CACHE_HOME:-$HOME/.cache}/codex-inline/active/current"
+python3 codex/test_focus.py "$binary"
+python3 codex/test_side_reasoning.py "$binary"
 ```
 
 Run `python3 codex/test_release.py` from the repository root to check the
-build profile, binary lookup, cache separation and sidebar patch. Deployment
-runs these checks and the launcher tests in the release checkout. Its SSH
-connection is isolated so the next interactive login can use its own
-configured forwards.
+build profile, binary lookup, failed updates, cache separation, history imports,
+automatic repair and the sidebar patch. Deployment runs these checks and
+the launcher tests in the release checkout. A full deployment also checks
+the launcher and updater links, the active shared-history runtime and its
+version against the native CLI. The SSH connection is isolated so the next
+interactive login can use its own configured forwards.
 
 ## npm updates
 
@@ -172,17 +239,42 @@ When `~/.local/bin/npm` is the standard symlink to the same prefix's
 `share/codex-inline/npm-codex` and points that symlink to it. The original npm
 CLI stays in place. System npm and existing custom launchers are left alone.
 
-Run `npm install -g @openai/codex` or `npm update -g @openai/codex` as usual.
-When npm updates the package or replaces its launcher, the hook runs
-`codex-update --no-upgrade` for the same prefix. A new version may take several
-minutes to compile. Restart Codex when the command completes. Local installs and
-unrelated npm commands pass through. The updater calls npm directly to avoid
-re-entering its own lock.
+The hook routes `npm install -g @openai/codex`, an explicit version such as
+`npm install -g @openai/codex@0.180.0`, and `npm update -g @openai/codex`
+through the same staging process as `codex-update`. A new version may take
+several minutes to compile and test. Restart Codex when the command completes.
+Local installs and unrelated npm commands pass through. For mixed global
+installs or additional npm flags, npm runs first and the hook calls
+`codex-update --no-upgrade` when the managed package changes.
+The updater calls npm directly to avoid re-entering its own lock.
 
-If a future Codex release changes the source layout, the hook reports the build
-failure and log location. The native CLI remains usable. After updating the
-patch, run `codex-update --no-upgrade` again. For an npm installation outside
-the managed prefix, use `codex-update` for upgrades.
+### Automatic compatibility repair
+
+When a patch no longer matches the upstream source or the Rust compiler reports
+a source error, the updater asks the candidate npm Codex for one fix.
+It runs `codex exec` directly in read-only, ephemeral mode with a ten-minute
+timeout. This uses the native CLI's login and can consume model quota. The model
+receives a diagnostic excerpt and can read relevant build sources. Set
+`CODEX_INLINE_AUTO_REPAIR=0` on the update command to skip this step.
+
+The updater accepts up to 16 exact replacements in existing production Rust
+files in the temporary checkout. For patch failures it also accepts changes
+to Rust fragments in the temporary `patch.py`. It compares Python syntax
+trees to restrict those edits to match and replacement strings in `change()`
+and marker strings in `locate()`. It retries the failed step once and requires a
+successful build, a nonempty passing set of focused TUI tests, and a matching
+CLI version. The model's code runs during tests and in the installed CLI.
+The release keeps its diagnosis and changes in `repair.json` next to
+`codex-package.json`. The fix stays local to that version and patch snapshot.
+Your dotfiles checkout stays unchanged.
+
+If the repair fails, the updater reports the build log. Retry a staged upgrade
+with `codex-update` or the original versioned command. The launcher uses
+`active/current` to find the last successfully activated patch even if npm has
+already moved to another version. It validates the package, code-mode host
+and shared history support before starting. Use `codex-update --no-upgrade` to
+retry the currently installed npm version. `codex-native` always runs that
+native version.
 
 ## Display math colors
 
@@ -254,14 +346,23 @@ the launcher in a separate release checkout before installing it against
 the host's existing Codex version. Local edits in `~/dotfiles` stay intact.
 Pass `--launchers-only` before the host name to keep its active patched build.
 
+- `dispatch.rs` reads the Rust syntax tree to locate the document event handler
+  and its offline filter. It preserves the original field bindings and guards.
+  Missing or ambiguous matches stop the build.
 - `patch.py` connects the renderer to Codex Markdown, viewed images, terminal
   redraw and focus events. Source changes are fingerprinted by the updater.
+- `model_steps.rs` keeps the picker and keyboard shortcuts in the same order.
+  Changing the reasoning level within a model reads the current catalog in place.
+- `history.py` streams related table rows and checks destination threads by ID.
+  Rollouts are staged before the write lock and checked again before publication.
 - `frame_output.rs` buffers complete loading/reflow frames, including cursor
   and color changes. Intermediate Crossterm flushes do not expose partial text
   updates to tmux. Startup queries and output outside a frame still flush normally.
 - `inline_media.rs`, `inline_kitty.rs`, `inline_raster.rs` implement Rust image
-  preparation, bounded caches, scrolling and tmux cleanup. WezTerm uploads an
-  image once and reuses placements/crops; eligible JPEGs keep original bytes.
+  preparation, bounded caches, scrolling and tmux cleanup. Concurrent requests
+  for the same layout share a result. Rendering runs outside the cache lock.
+  WezTerm uploads an image once and reuses placements and crops. Eligible
+  JPEGs keep their original bytes.
   When a new WezTerm client attaches to tmux, the foreground pane checks
   graphics support once and uploads the visible images to that client.
   Scrolling moves existing formula placements without clearing them first.

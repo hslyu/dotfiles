@@ -1,3 +1,30 @@
+# Codex 0.180.0 deployment checks — 2026-12-23
+
+The patched CLI fingerprint is `7e255a3eba2d1c04`. Updating the launcher,
+updater or history importer alone leaves this fingerprint unchanged.
+
+| Check | Coverage |
+|---|---|
+| `python3 codex/test_release.py` | Cached lookup without Node, package rollback, repair restrictions, malformed input, repeat imports and preservation of local titles |
+| `cargo test --locked --release --manifest-path codex/launcher/Cargo.toml` | Rust event parsing, runtime fallback, login selection, bounded concurrent queries, quota checks and account isolation |
+| `test_side_reasoning.py` | Local mock provider, parent and side conversations, picker order, keyboard navigation and session-only changes |
+| `test_focus.py` | Private tmux server, simulated WezTerm focus changes, image reuse and cleanup on a real tmux window switch |
+
+An isolated prefix was tested with the cached npm package, a second install
+through the npm hook, `--no-upgrade` and `--launchers-only`. No login or live
+provider was needed for these checks. For the terminal tests, see the
+[commands in the README](README.md#terminal-performance).
+
+The 160 focused TUI tests passed with a temporary home, the original snapshot
+files and no inherited Codex session or provider environment. Run the suite
+in that environment even when the update was requested inside Codex.
+
+The title import benchmark used 100,000 synthetic JSON lines and one pending
+title matching the last line. Python peak allocation during the destination
+scan fell from 19,604 KiB to 12 KiB. For the updater's cached lookup through
+`codex-native`, the median of 21 alternating runs fell from 62.8 ms to 28.0 ms
+on the same Linux host. This measures the cache command only.
+
 # Codex 0.177.4 regression checks — 2026-12-17
 
 Patch fingerprint `6735fff5c66fdbb8`. Run the launcher tests from the README

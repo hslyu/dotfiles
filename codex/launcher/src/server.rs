@@ -1,7 +1,7 @@
 use crate::Launcher;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Local, TimeZone};
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
@@ -16,6 +16,18 @@ use tokio::{
     process::{ChildStdin, ChildStdout},
     time::timeout,
 };
+
+// Each live query starts a separate app-server. Preserve home order for quota ties.
+const MAX_ACCOUNT_SERVERS: usize = 8;
+
+pub(crate) async fn account_queries<F: Future>(
+    requests: impl Iterator<Item = F>,
+) -> Vec<F::Output> {
+    stream::iter(requests)
+        .buffered(MAX_ACCOUNT_SERVERS)
+        .collect()
+        .await
+}
 
 pub fn display_time(seconds: i64) -> String {
     Local
@@ -88,7 +100,7 @@ impl Launcher {
     pub async fn rpc<T>(
         &self,
         home: &Path,
-        identity: bool,
+        experimental: bool,
         query: impl AsyncFnOnce(&mut Server) -> Result<T>,
     ) -> Result<T> {
         // Probe only the saved login. Never use an API key from the parent shell.
@@ -108,7 +120,7 @@ impl Launcher {
         };
         let result = timeout(Duration::from_secs(20), async {
             let mut init = json!({"clientInfo":{"name":"local-chat-picker","version":"1"}});
-            if identity {
+            if experimental {
                 init["capabilities"] = json!({"experimentalApi":true});
             }
             server.request("initialize", init).await?;
@@ -151,7 +163,7 @@ impl Launcher {
         } else {
             self.homes()?
         };
-        let pages = join_all(homes.iter().map(|(account, home)| {
+        let pages = account_queries(homes.iter().map(|(account, home)| {
             let mut params = params.clone();
             self.rpc(home, false, async move |server| {
                 let mut rows = Vec::new();
@@ -178,6 +190,7 @@ impl Launcher {
         let mut failed = false;
         for ((account, _), result) in homes.into_iter().zip(pages) {
             match result {
+                Ok(page) if rows.is_empty() => rows = page,
                 Ok(page) => rows.extend(page),
                 Err(e) => {
                     eprintln!("[codex] {account}: {e}");
@@ -200,4 +213,27 @@ impl Launcher {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn account_queries_bound_concurrency_and_keep_input_order() {
+    use std::cell::Cell;
+    let active = Cell::new(0);
+    let peak = Cell::new(0);
+    let jobs = 0..(3 * MAX_ACCOUNT_SERVERS);
+    let result = account_queries(jobs.clone().map(|index| {
+        let (active, peak) = (&active, &peak);
+        async move {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            if index % 2 == 0 {
+                tokio::task::yield_now().await;
+            }
+            active.set(active.get() - 1);
+            index
+        }
+    }))
+    .await;
+    assert_eq!(result, jobs.collect::<Vec<_>>());
+    assert!((2..=MAX_ACCOUNT_SERVERS).contains(&peak.get()));
 }

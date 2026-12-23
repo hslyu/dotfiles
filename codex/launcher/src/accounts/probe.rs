@@ -2,10 +2,9 @@
 use super::{Launcher, Login, Query, label, save};
 use crate::{
     read_json,
-    server::{Server, display_time},
+    server::{Server, account_queries, display_time},
 };
 use anyhow::{Context, Result, ensure};
-use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, process::Stdio, time::Duration};
 use tokio::time::timeout;
@@ -155,7 +154,8 @@ impl Login {
 
 impl Launcher {
     async fn probe(&self, name: &str, dir: &Path, query: Query) -> Result<Login> {
-        self.rpc(dir, query == Query::Identity, async |server| {
+        let experimental = matches!(query, Query::Identity | Query::Apps | Query::AutoWithApps);
+        self.rpc(dir, experimental, async |server| {
             if matches!(query, Query::Email | Query::Identity) {
                 return Login::read(server, query).await;
             }
@@ -163,7 +163,7 @@ impl Launcher {
             let key = label_key(dir);
             let cached = key
                 .as_ref()
-                .filter(|_| query == Query::Auto)
+                .filter(|_| matches!(query, Query::Auto | Query::AutoWithApps))
                 .and_then(|key| Login::cached_label(&path, key));
             let cache_hit = cached.is_some();
             let mut login = match cached {
@@ -175,29 +175,50 @@ impl Launcher {
                 return Ok(login);
             }
 
-            // A cached label never grants capacity. Read all windows on this same connection.
-            let report = server
-                .request(
-                    "account/rateLimits/read",
-                    json!({"excludeResetCreditDetails":true}),
-                )
-                .await
-                .unwrap_or_default();
-            let plan = codex_limits(&report)["planType"].as_str();
-            let changed = plan.is_some_and(|p| p != login.plan);
-            if cache_hit && changed {
-                login = Login::read(server, query).await?;
+            // Listing apps needs no quota. Selection always checks live usage first.
+            let mut save_label = !cache_hit;
+            if query != Query::Apps {
+                let report = server
+                    .request(
+                        "account/rateLimits/read",
+                        json!({"excludeResetCreditDetails":true}),
+                    )
+                    .await
+                    .unwrap_or_default();
+                let plan = codex_limits(&report)["planType"].as_str();
+                if cache_hit && plan.is_some_and(|p| p != login.plan) {
+                    login = Login::read(server, query).await?;
+                    save_label = true;
+                }
+                if login.status.is_empty() {
+                    login.usage(&report, query);
+                }
+            }
+            if query == Query::Apps || (query == Query::AutoWithApps && login.remaining > 0.) {
+                // A cached plugin directory can survive disconnects or workspace changes.
+                let snapshot = server
+                    .request("app/installed", json!({"forceRefresh":true}))
+                    .await?;
+                let mut apps: Vec<_> = snapshot["apps"]
+                    .as_array()
+                    .context("Missing app list")?
+                    .iter()
+                    .filter(|app| app["enabled"] == true && app["callable"] == true)
+                    .filter_map(|app| app["runtimeName"].as_str())
+                    .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+                    .map(str::to_owned)
+                    .collect();
+                apps.sort();
+                apps.dedup();
+                login.apps = Some(apps);
             }
             // Never select a new login using the previous login's allowance.
             ensure!(label_key(dir) == key, "Login changed during account check");
-            if (!cache_hit || changed)
+            if save_label
                 && let Some(key) = key
                 && !login.email.is_empty()
             {
                 let _ = login.save_label(&path, &key);
-            }
-            if login.status.is_empty() {
-                login.usage(&report, query);
             }
             Ok(login)
         })
@@ -224,7 +245,7 @@ impl Launcher {
             }
             Login { name, dir, ..info }
         });
-        let mut logins = join_all(probes).await;
+        let mut logins = account_queries(probes).await;
         label(&mut logins);
         Ok(logins)
     }

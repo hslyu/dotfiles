@@ -27,6 +27,11 @@ id=1
 while read -r request; do
     id=$((id + 1))
     case "$request" in
+        *app/installed*)
+            echo apps >> calls
+            test -f apps || exit 1
+            read -r apps < apps
+            echo '{"id":'$id',"result":{"apps":'$apps'}}' ;;
         *account/read*)
             echo account >> calls
             echo '{"id":'$id',"result":{"account":{"type":"chatgpt","email":"'$plan'@example.org","planType":"'$plan'"}}}' ;;
@@ -74,6 +79,62 @@ async fn startup_compares_all_live_limits_on_every_launch() -> Result<()> {
     assert_eq!(launcher.best_account().await?.0, launcher.root);
     fs::write(first.join(".env"), "")?;
     assert!(launcher.preview().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn app_selection_requires_live_tools_and_remaining_usage() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let launcher = fixture(tmp.path())?;
+    let first = &launcher.root;
+    let second = first.join("accounts/beta");
+    for dir in [first, &second] {
+        mkdir(dir)?;
+        fs::write(dir.join("auth.json"), "fixture")?;
+    }
+    fs::write(first.join("used"), "1\n")?;
+    fs::write(second.join("used"), "25\n")?;
+    let gmail = json!({"runtimeName":"Gmail","enabled":true,"callable":true});
+    let drive = json!({"runtimeName":"Google Drive","enabled":true,"callable":true});
+    save(
+        &first.join("apps"),
+        &json!([
+            {"runtimeName":"Gmail","enabled":true,"callable":false},
+            {"runtimeName":"Gmail","enabled":false,"callable":true},
+            drive
+        ]),
+    )?;
+    save(&second.join("apps"), &json!([gmail, drive]))?;
+    assert_eq!(launcher.best_account().await?.0, *first);
+    assert!(!fs::read_to_string(first.join("calls"))?.contains("apps"));
+    assert_eq!(
+        launcher.best_with_apps(&["gmail", "Google Drive"]).await?.0,
+        second
+    );
+    save(&first.join("apps"), &json!([gmail]))?;
+    assert_eq!(launcher.best_with_apps(&["GMail"]).await?.0, *first);
+    assert_eq!(
+        launcher.best_with_apps(&["gmail", "google drive"]).await?.0,
+        second
+    );
+    fs::remove_file(first.join("apps"))?;
+    fs::write(second.join("used"), "100\n")?;
+    fs::remove_file(second.join("calls"))?;
+    assert!(launcher.best_with_apps(&["gmail"]).await.is_err());
+    assert_eq!(fs::read_to_string(second.join("calls"))?, "start\nusage\n");
+    fs::remove_file(second.join("calls"))?;
+    assert_eq!(
+        launcher.logins(Query::Apps).await?[1]
+            .apps
+            .as_ref()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        fs::read_to_string(second.join("calls"))?,
+        "start\naccount\napps\n"
+    );
     Ok(())
 }
 
@@ -292,6 +353,14 @@ async fn settings_are_live_across_existing_and_new_accounts() -> Result<()> {
     assert_eq!(fs::read_to_string(&primary)?, "model = 'second'");
     fs::write(new.join("AGENTS.md"), "shared")?;
     fs::write(new.join("rules/default.rules"), "rule")?;
+    mkdir(&launcher.root.join("skills/overleaf"))?;
+    fs::write(launcher.root.join("skills/overleaf/SKILL.md"), "shared")?;
+    assert_eq!(
+        fs::read_to_string(new.join("skills/overleaf/SKILL.md"))?,
+        "shared"
+    );
+    assert!(!new.join("plugins").is_symlink());
+    assert!(!old.join("plugins").is_symlink());
     fs::write(new.join("skills/test"), "skill")?;
     for file in [
         "config.toml",

@@ -4,6 +4,7 @@
 import argparse
 from contextlib import closing, contextmanager, ExitStack
 import fcntl
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -16,9 +17,15 @@ import uuid
 
 
 STATE_TABLES = (
-    'projects', 'project_roots', 'thread_sections', 'thread_dynamic_tools',
-    'thread_spawn_edges', 'thread_attachments', 'thread_read_receipts',
-    'guardian_review_feedback', 'session_model_ids',
+    'projects',
+    'project_roots',
+    'thread_sections',
+    'thread_dynamic_tools',
+    'thread_spawn_edges',
+    'thread_attachments',
+    'thread_read_receipts',
+    'guardian_review_feedback',
+    'session_model_ids',
 )
 BLOCK_SIZE = 1024 * 1024
 
@@ -39,8 +46,11 @@ def locked(path, mode='a+b', flags=fcntl.LOCK_EX):
 
 
 def database(home, kind, mode='ro'):
-    matches = ((int(match[1]), path) for path in home.glob(f'{kind}_*.sqlite')
-               if (match := re.fullmatch(fr'{kind}_(\d+)\.sqlite', path.name)))
+    matches = (
+        (int(match[1]), path)
+        for path in home.glob(f'{kind}_*.sqlite')
+        if (match := re.fullmatch(rf'{kind}_(\d+)\.sqlite', path.name))
+    )
     _, path = max(matches, default=(0, None))
     if path is None:
         return None
@@ -77,53 +87,58 @@ def rollout(home, thread):
 
 
 def put_rows(connection, table, rows, *, update=False):
-    rows = list(rows)
-    if not rows:
+    rows = iter(rows)
+    first = next(rows, None)
+    if first is None:
         return
-    columns = [f'"{column[1]}"' for column in connection.execute(f'PRAGMA table_info({table})')
-               if column[1] in rows[0].keys()]
+    fields = first.keys()
+    columns = [col[1] for col in connection.execute(f'PRAGMA table_info({table})') if col[1] in fields]
     if not columns:
         raise ValueError(f'Incompatible destination table: {table}')
-    names = ', '.join(columns)
+    names = ['"' + name.replace('"', '""') + '"' for name in columns]
     placeholders = ', '.join('?' for _ in columns)
     conflict = 'DO NOTHING'
     if update:
-        conflict = 'DO UPDATE SET ' + ', '.join(f'{name} = excluded.{name}' for name in columns if name != '"id"')
-    connection.executemany(f'INSERT INTO {table} ({names}) VALUES ({placeholders}) ON CONFLICT {conflict}',
-                           (tuple(row[name[1:-1]] for name in columns) for row in rows))
+        conflict = 'DO UPDATE SET ' + ', '.join(f'{name} = excluded.{name}' for name in names if name != '"id"')
+    # A matching SQLite cursor already yields positional rows in destination order.
+    values = chain((first,), rows)
+    if not isinstance(first, sqlite3.Row) or fields != columns:
+        values = (tuple(row[name] for name in columns) for row in values)
+    connection.executemany(
+        f'INSERT INTO {table} ({", ".join(names)}) VALUES ({placeholders}) ON CONFLICT {conflict}', values
+    )
 
 
 def names_in(home):
     index = home / 'session_index.jsonl'
-    names = {}
     if index.is_file():
         with index.open('rb') as source:
             for line in source:
                 try:
                     entry = json.loads(line)
-                    if entry['thread_name'].strip():
-                        names[entry['id']] = line.rstrip(b'\r\n') + b'\n'
+                    if isinstance(entry['id'], str) and entry['thread_name'].strip():
+                        yield entry['id'], line.rstrip(b'\r\n') + b'\n'
                 except (ValueError, TypeError, KeyError, AttributeError):
                     # Codex also skips incomplete and malformed index entries.
                     continue
-    return names
 
 
 def append_names(home, names):
     if not names:
         return
     with locked(home / 'session_index.jsonl.lock'):
-        for thread_id in names_in(home):
+        for thread_id, _ in names_in(home):
             names.pop(thread_id, None)
-        if names:
-            with (home / 'session_index.jsonl').open('ab+') as index:
-                if index.tell():
-                    index.seek(-1, os.SEEK_END)
-                    if index.read(1) != b'\n':
-                        index.write(b'\n')
-                index.writelines(names.values())
-                index.flush()
-                os.fsync(index.fileno())
+            if not names:
+                return
+        with (home / 'session_index.jsonl').open('ab+') as index:
+            if index.tell():
+                index.seek(-1, os.SEEK_END)
+                if index.read(1) != b'\n':
+                    index.write(b'\n')
+            index.writelines(names.values())
+            index.flush()
+            os.fsync(index.fileno())
 
 
 def stage_rollout(source, staged):
@@ -133,14 +148,18 @@ def stage_rollout(source, staged):
             before = source.stat()
             shutil.copyfile(source, staged)
             after = source.stat()
-            if (before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns):
+            if (before.st_ino, before.st_size, before.st_mtime_ns) == (
+                after.st_ino,
+                after.st_size,
+                after.st_mtime_ns,
+            ):
                 break
         else:
             raise ValueError(f'Rollout changed while importing: {source}')
         os.fsync(target.fileno())
 
 
-def choose_threads(destination, target_rows, sources):
+def choose_threads(destination, target, sources):
     selected = {}
     for home, connection in sources:
         indexed = set()
@@ -148,9 +167,13 @@ def choose_threads(destination, target_rows, sources):
             thread_id = row['id']
             path = rollout(home, row)
             indexed.add(path)
-            existing = selected.get(thread_id)
-            target = target_rows.get(thread_id)
-            old_path = existing[1] if existing else rollout(destination, target) if target else None
+            if thread_id in selected:
+                old_path = selected[thread_id][1]
+            else:
+                previous = target.execute(
+                    'SELECT id, rollout_path FROM threads WHERE id = ?', (thread_id,)
+                ).fetchone()
+                old_path = rollout(destination, previous) if previous else None
             order = compare(path, old_path) if old_path else 1
             if order is None:
                 raise ValueError(f'Divergent copies of thread {thread_id}: {old_path} and {path}')
@@ -164,18 +187,18 @@ def choose_threads(destination, target_rows, sources):
 
 def rollout_files(home):
     for directory in ('sessions', 'archived_sessions'):
-        yield from (path for path in (home / directory).rglob('rollout-*')
-                    if path.is_file() and path.name.endswith(('.jsonl', '.jsonl.zst')))
+        yield from (
+            path
+            for path in (home / directory).rglob('rollout-*')
+            if path.is_file() and path.name.endswith(('.jsonl', '.jsonl.zst'))
+        )
 
 
-def thread_rows(connection):
-    return {row['id']: row for row in connection.execute('SELECT * FROM threads')}
-
-
-def publish_rollouts(scope, destination, lock_dir, target_rows, selected, staging):
+def publish_rollouts(scope, destination, lock_dir, target, selected, staging):
     pending = []
     for thread_id, (home, source, row) in selected.items():
-        previous = target_rows.get(thread_id)
+        # Recheck only staged threads under the write lock. Local metadata may have changed.
+        previous = target.execute('SELECT * FROM threads WHERE id = ?', (thread_id,)).fetchone()
         path = rollout(destination, previous) if previous else destination / source.relative_to(home)
         staged = staging / thread_id
         order = compare(staged, path) if path.exists() else None
@@ -191,8 +214,17 @@ def publish_rollouts(scope, destination, lock_dir, target_rows, selected, stagin
             if previous and order in (-1, 0):
                 continue
         if previous:
-            for column in ('archived', 'archived_at', 'name', 'title', 'is_pinned',
-                           'thread_section_id', 'section_position', 'section_entered_at_ms', 'project_id'):
+            for column in (
+                'archived',
+                'archived_at',
+                'name',
+                'title',
+                'is_pinned',
+                'thread_section_id',
+                'section_position',
+                'section_entered_at_ms',
+                'project_id',
+            ):
                 if column in previous.keys() and column in row:
                     row[column] = previous[column]
         row['rollout_path'] = str(path)
@@ -227,8 +259,10 @@ def import_history(destination, homes):
         if target is None:
             raise ValueError(f'Open Codex once in {destination} to initialize its conversation index')
         scope.enter_context(closing(target))
-        selected = choose_threads(destination, thread_rows(target), sources)
-        staging = Path(scope.enter_context(tempfile.TemporaryDirectory(dir=destination, prefix='.history-import-')))
+        selected = choose_threads(destination, target, sources)
+        staging = Path(
+            scope.enter_context(tempfile.TemporaryDirectory(dir=destination, prefix='.history-import-'))
+        )
         for thread_id, (_, source, _) in selected.items():
             stage_rollout(source, staging / thread_id)
 
@@ -238,19 +272,27 @@ def import_history(destination, homes):
         target.execute('PRAGMA foreign_keys = ON')
         with target:
             target.execute('BEGIN IMMEDIATE')
-            target_rows = thread_rows(target)
-            imported = publish_rollouts(scope, destination, lock_dir, target_rows, selected, staging)
+            imported = publish_rollouts(scope, destination, lock_dir, target, selected, staging)
             put_rows(target, 'threads', imported, update=True)
             for _, connection in sources:
-                tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                tables = {
+                    row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                }
                 for table in STATE_TABLES:
                     if table in tables:
                         put_rows(target, table, connection.execute(f'SELECT * FROM {table}'))
         for home, _ in sources:
             import_goals(destination, home)
-        names = {thread_id: line for home, _ in sources for thread_id, line in names_in(home).items()}
-        known = target_rows.keys() | {row['id'] for row in imported}
-        append_names(destination, {thread_id: line for thread_id, line in names.items() if thread_id in known})
+        # Look up names by primary key so a small import need not scan the destination.
+        names = {}
+        for home, _ in sources:
+            for thread_id, line in names_in(home):
+                if (
+                    thread_id in names
+                    or target.execute('SELECT 1 FROM threads WHERE id = ?', (thread_id,)).fetchone()
+                ):
+                    names[thread_id] = line
+        append_names(destination, names)
         return len(imported)
 
 
@@ -259,14 +301,15 @@ def import_goals(destination, home):
     if source is None:
         return
     with closing(source):
-        rows = list(source.execute('SELECT * FROM thread_goals'))
-        if not rows:
+        rows = source.execute('SELECT * FROM thread_goals')
+        first = rows.fetchone()
+        if first is None:
             return
         target = database(destination, 'goals', 'rw')
         if target is None:
             raise ValueError(f'Open Codex once in {destination} to initialize its goals index')
         with closing(target), target:
-            put_rows(target, 'thread_goals', rows)
+            put_rows(target, 'thread_goals', chain((first,), rows))
 
 
 def main():

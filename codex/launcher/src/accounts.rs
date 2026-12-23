@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "Usage: codex accounts [add | import | link]\n       codex-NAME [COMMAND]\n       codex --account EMAIL[:PLAN] [COMMAND]\n       codex --account NAME login --device-auth";
+const USAGE: &str = "Usage: codex accounts [add | import | link | apps]\n       codex --with-app APP[,APP...] [COMMAND]\n       codex-NAME [COMMAND]\n       codex --account EMAIL[:PLAN] [COMMAND]\n       codex --account NAME login --device-auth";
 const RESERVED: &[&str] = &[
     "auto",
     "default",
@@ -59,6 +59,8 @@ enum Query {
     Email,
     List,
     Auto,
+    AutoWithApps,
+    Apps,
     Identity,
 }
 
@@ -72,6 +74,7 @@ struct Login {
     key: Option<(String, String)>,
     status: String,
     remaining: f64,
+    apps: Option<Vec<String>>,
 }
 
 fn label(logins: &mut [Login]) {
@@ -211,12 +214,33 @@ impl Launcher {
     }
 
     pub async fn best_account(&self) -> Result<(PathBuf, String)> {
-        // join_all preserves homes() order, so ties are stable across launches.
+        self.best_with_apps(&[]).await
+    }
+
+    pub async fn best_with_apps(&self, required: &[&str]) -> Result<(PathBuf, String)> {
+        let query = if required.is_empty() {
+            Query::Auto
+        } else {
+            Query::AutoWithApps
+        };
+        // A strict comparison keeps the first login when remaining usage ties.
         let mut best: Option<Login> = None;
-        for login in self.logins(Query::Auto).await? {
-            if login.remaining > best.as_ref().map_or(0., |b| b.remaining) {
+        for login in self.logins(query).await? {
+            if login.remaining <= best.as_ref().map_or(0., |b| b.remaining) {
+                continue;
+            }
+            let apps = login.apps.as_deref().unwrap_or_default();
+            if required
+                .iter()
+                .all(|name| apps.iter().any(|app| app.eq_ignore_ascii_case(name)))
+            {
                 best = Some(login);
             }
+        }
+        if best.is_none() && !required.is_empty() {
+            bail!(
+                "요청한 앱을 사용할 수 있고 잔여량이 있는 계정을 확인하지 못했습니다. codex accounts apps 및 codex accounts로 확인하세요."
+            );
         }
         let login = best.context("사용 가능한 계정을 확인할 수 없습니다. codex accounts에서 로그인과 잔여량을 확인하세요.")?;
         Ok((login.dir, login.label))
@@ -364,6 +388,16 @@ impl Launcher {
                         format!("codex-{}", login.name)
                     };
                     println!("{}\t{}\t{command}", login.label, login.status);
+                }
+            }
+            ["apps"] => {
+                for login in self.logins(Query::Apps).await? {
+                    let available = match login.apps {
+                        None => "unavailable".to_owned(),
+                        Some(apps) if apps.is_empty() => "(none)".to_owned(),
+                        Some(apps) => apps.join(", "),
+                    };
+                    println!("{}\t{available}", login.name);
                 }
             }
             ["link"] => {

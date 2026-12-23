@@ -39,10 +39,18 @@ if [[ -n "$(git -C "$release_dir" status --porcelain -- codex)" ]]; then
   printf '[codex-inline] Local changes in release directory %s\n' "$release_dir" >&2
   exit 1
 fi
+export PYTHONDONTWRITEBYTECODE=1
 python3 "$release_dir/codex/test_release.py"
 cargo test --quiet --locked --release --manifest-path "$release_dir/codex/launcher/Cargo.toml" \
   --target-dir "${XDG_CACHE_HOME:-$HOME/.cache}/codex-inline/launcher-target"
 python3 "$release_dir/codex/update.py" "$update_mode"
+[[ "$HOME/.local/bin/codex-update" -ef "$release_dir/codex/update.py" ]]
+[[ "$HOME/.local/bin/codex" -ef "$HOME/.local/share/codex-inline/launcher" ]]
+if [[ "$update_mode" == --no-upgrade ]]; then
+  binary=$("$HOME/.local/bin/codex-update" --native "$HOME/.local/bin/codex-native" --cached-only --shared-history)
+  [[ "$binary" -ef "${XDG_CACHE_HOME:-$HOME/.cache}/codex-inline/active/current" ]]
+  [[ "$("$binary" --version)" == "$("$HOME/.local/bin/codex-native" --version)" ]]
+fi
 "$HOME/.local/bin/codex" --version
 printf '[codex-inline] Deployed %s on %s (existing dotfiles changes preserved)\n' "$commit" "$(hostname)"
 REMOTE

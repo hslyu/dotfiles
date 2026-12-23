@@ -266,61 +266,66 @@ pub(crate) fn render(
     }
     let geometry = geometry();
     let cell = geometry.cell?;
-    let request = serde_json::json!({"kind":kind,"source":source,"cols":cols,
-        "cwd":cwd.and_then(Path::to_str).unwrap_or(".")})
-    .to_string();
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Media>>>> = OnceLock::new();
-    let mut cache_key = format!("{request}:{cell:?}:{}", geometry.cached());
-    if matches!(kind, "image" | "pdf") {
-        let path = inline_raster::local_path(source, cwd.unwrap_or(Path::new(".")))?;
-        if let Ok(meta) = path.metadata() {
-            cache_key.push_str(&format!("{:?}:{}", meta.modified(), meta.len()));
-        }
+    let cols = cols as u16;
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum Input {
+        Image(inline_raster::LocalImage, bool),
+        Math(String),
     }
-    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
-    if cache.len() > 256 {
-        cache.clear();
-    }
-    let media = cache
-        .entry(cache_key)
-        .or_insert_with(|| {
-            if matches!(kind, "image" | "pdf") {
-                // PDF pages are already encoded by Poppler. Both painters can
-                // consume JPEG directly; avoid resizing and re-encoding PNG on
-                // the UI thread even when the terminal uses native SIXEL.
-                return (if geometry.cached() || kind == "pdf" {
-                    inline_raster::prepare_cached_image
-                } else {
-                    inline_raster::prepare_image
-                })(source, cwd.unwrap_or(Path::new(".")), cols as u16, cell);
-            }
-            if kind != "display_math" {
-                return None;
-            }
-            let png_meta = run_renderer(&helper, "prepare", &request)?;
-            #[derive(serde::Deserialize)]
-            struct MathRender {
-                #[serde(flatten)]
-                media: Media,
-                selected_key: Option<String>,
-            }
-            let MathRender {
-                media,
-                selected_key,
-            } = serde_json::from_slice(&png_meta).ok()?;
-            MATH_SOURCE
-                .get_or_init(Default::default)
-                .lock()
-                .ok()?
-                .entry(media.key.clone())
-                .or_insert_with(|| MathSource {
-                    latex: Box::from(source),
-                    selected_key,
-                });
-            Some(media)
+    let input = match kind {
+        "image" | "pdf" => Input::Image(
+            inline_raster::LocalImage::resolve(source, cwd.unwrap_or(Path::new(".")))?,
+            geometry.cached() || kind == "pdf",
+        ),
+        "display_math" => Input::Math(source.to_owned()),
+        _ => return None,
+    };
+    // A slow TeX subprocess must not hold the cache lock. Concurrent requests
+    // for the same layout share one result, including the formatted markers.
+    type Cache = BudgetCache<(Input, u16, CellSize), OnceLock<Option<String>>>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let key = (input, cols, cell);
+    let slot = {
+        let mut cache = CACHE
+            .get_or_init(|| Mutex::new(Cache::new(8 * 1024 * 1024)))
+            .lock()
+            .ok()?;
+        cache.get(&key).unwrap_or_else(|| {
+            let slot = Arc::new(OnceLock::new());
+            cache.insert(key.clone(), Arc::clone(&slot), source.len() + 1024);
+            slot
         })
-        .as_ref()?;
-    Some(media_markers(media))
+    };
+    slot.get_or_init(|| {
+        if let Input::Image(image, direct) = &key.0 {
+            return Some(media_markers(&image.prepare(cols, cell, *direct)?));
+        }
+        let request = serde_json::json!({"kind":kind,"source":source,"cols":cols,
+            "cwd":cwd.and_then(Path::to_str).unwrap_or(".")})
+        .to_string();
+        let png_meta = run_renderer(&helper, "prepare", &request)?;
+        #[derive(serde::Deserialize)]
+        struct MathRender {
+            #[serde(flatten)]
+            media: Media,
+            selected_key: Option<String>,
+        }
+        let MathRender {
+            media,
+            selected_key,
+        } = serde_json::from_slice(&png_meta).ok()?;
+        MATH_SOURCE
+            .get_or_init(Default::default)
+            .lock()
+            .ok()?
+            .entry(media.key.clone())
+            .or_insert_with(|| MathSource {
+                latex: Box::from(source),
+                selected_key,
+            });
+        Some(media_markers(&media))
+    })
+    .clone()
 }
 
 pub(crate) fn pdf_geometry() -> Option<(CellSize, bool)> {

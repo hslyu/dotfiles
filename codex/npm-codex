@@ -26,6 +26,22 @@ if ! "$global" || ! "$install" || [[ ! "$codex" -ef "$launcher" ]]; then
     exec "$npm" "$@"
 fi
 
+# Stage standalone Codex installs. Preserve npm semantics for mixed installs,
+# custom flags, different prefixes and unrelated packages.
+if [[ $# == 3 && $1 =~ ^(install|i|add|update|up|upgrade)$ ]]; then
+    spec=
+    case "$2" in
+        -g|--global|--global=true|--location=global) spec=$3 ;;
+    esac
+    case "$3" in
+        -g|--global|--global=true|--location=global) spec=$2 ;;
+    esac
+    case "$spec" in
+        @openai/codex) exec "$prefix/bin/codex-update" --prefix "$prefix" ;;
+        @openai/codex@?*) exec "$prefix/bin/codex-update" --prefix "$prefix" --version="${spec#@openai/codex@}" ;;
+    esac
+fi
+
 # A global update can replace the package while keeping our bin symlink.
 before=
 if [[ -r "$manifest" ]]; then before=$(<"$manifest"); fi

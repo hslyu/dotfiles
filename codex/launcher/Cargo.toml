@@ -3,13 +3,20 @@ name = "codex-launcher"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+default-run = "codex-launcher"
 publish = false
+
+[[bin]]
+name = "codex-dispatch"
+path = "../inline/dispatch.rs"
 
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["process"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "3", features = ["full", "visit"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
