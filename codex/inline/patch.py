@@ -305,7 +305,9 @@ def apply(root, dispatch=None):
     if (root/'sidebar_image.rs').exists():
         document=patch.source('app/sidebar_document.rs')
         patch_dispatch(patch, dispatch)
+        patch_drop_cache(patch)
         patch_pdf(change, document)
+        patch_account_switch(patch)
         sidebar=(Path(__file__).parent/'sidebar_pdf.rs').read_text()
         if 'pub(crate) enum HintFocus' in patch.source('footer_hint.rs'):
             sidebar=sidebar.replace('crate::footer_hint::shortcut(', 'crate::footer_hint::Hint::key(')
@@ -1068,6 +1070,133 @@ def patch_dispatch(patch, dispatch):
     if result.returncode or not result.stdout:
         raise RuntimeError(f'Incompatible Codex source: {name}: document dispatch')
     patch.edits[name] = result.stdout
+
+
+def patch_account_switch(patch):
+    # Only the multi-view local TUI has the per-view draft and activity guards.
+    if not (patch.root / 'app/thread_views.rs').exists():
+        return
+    change = patch.change
+    patch.edits['app/account_switch.rs'] = Path(__file__).with_name('account_switch.rs').read_text()
+    change('app.rs', 'mod exit_summary;', 'mod exit_summary;\npub(crate) mod account_switch;')
+    change('slash_command.rs', '    Status,\n', '    Status,\n    Accounts,\n')
+    change('slash_command.rs', '            SlashCommand::Status =>',
+           '            SlashCommand::Accounts => "check remaining usage and switch logins",\n            SlashCommand::Status =>')
+    change('slash_command.rs', '\n            | SlashCommand::Status\n',
+           '\n            | SlashCommand::Status\n            | SlashCommand::Accounts\n')
+    change('slash_command.rs', '            SlashCommand::Voice => true,',
+           '''            SlashCommand::Accounts => std::env::var_os("CODEX_INLINE_LAUNCHER").is_some(),
+            SlashCommand::Voice => true,''')
+    change('chatwidget/slash_dispatch.rs', '            SlashCommand::Status => {',
+           '''            SlashCommand::Accounts => self.app_event_tx.send(AppEvent::OpenAccounts),
+            SlashCommand::Status => {''')
+    change('chatwidget/slash_dispatch.rs', '            | SlashCommand::Status\n',
+           '            | SlashCommand::Status\n            | SlashCommand::Accounts\n')
+    change('chatwidget.rs', '    pub(crate) fn add_ps_output(&mut self) {',
+           '''    pub(crate) fn account_switch_busy(&self) -> bool {
+        self.is_user_turn_pending_or_running() || self.has_unsent_input()
+            || !self.unified_exec_processes.is_empty() || self.has_pending_protected_request()
+    }
+
+    pub(crate) fn add_ps_output(&mut self) {''')
+    change('chatwidget/turn_runtime.rs', '                self.notify(Notification::AgentTurnComplete {\n                    response: notification_response,',
+           '''                if std::env::var_os("CODEX_INLINE_BALANCE").is_some()
+                    && let Some(id) = self.thread_id()
+                {
+                    self.app_event_tx.send(AppEvent::BalanceAfterTurn(id));
+                }
+                self.notify(Notification::AgentTurnComplete {
+                    response: notification_response,''')
+    change('tui.rs', '    pub(crate) rdrop_pending: usize,',
+           '''    pub(crate) account_read_pending: bool,
+    pub(crate) balance_checked: Option<std::time::Instant>,
+    pub(crate) switch_account: Option<(String, String, bool)>,
+    pub(crate) rdrop_pending: usize,''')
+    change('tui.rs', '            rdrop_pending: 0,',
+           '''            account_read_pending: false,
+            balance_checked: (std::env::var("CODEX_INLINE_BALANCE").as_deref() == Ok("resumed"))
+                .then(std::time::Instant::now),
+            switch_account: None,
+            rdrop_pending: 0,''')
+    change('app_event.rs', '    OpenDaemonMenu,', '''    OpenAccounts,
+    BalanceAfterTurn(ThreadId),
+    BalanceReady(ThreadId, String, String),
+    AccountsLoaded(Option<ThreadId>, Option<Vec<crate::app::account_switch::AccountRow>>),
+    SwitchAccount(ThreadId, String, std::time::Instant),
+    OpenDaemonMenu,''')
+    change('app/event_dispatch.rs', '            AppEvent::OpenDaemonMenu => {',
+           '''            AppEvent::OpenAccounts => self.request_accounts(tui),
+            AppEvent::BalanceAfterTurn(id) => self.balance_after_turn(tui, id),
+            AppEvent::BalanceReady(id, turn, account) => {
+                if self.chat_widget.last_turn_id() == Some(turn.as_str())
+                    && self.ready_to_balance(tui, id)
+                {
+                    tui.switch_account = Some((account, id.to_string(), true));
+                    return Ok(self.handle_exit_mode(app_server, ExitMode::ShutdownFirst).await);
+                }
+            }
+            AppEvent::AccountsLoaded(id, rows) => self.show_accounts(tui, id, rows),
+            AppEvent::SwitchAccount(id, account, checked) => {
+                if let Some(reason) = self.switch_blocker(tui, Some(id)) {
+                    self.chat_widget.add_warning_message(reason.into());
+                } else if checked.elapsed() > Duration::from_secs(60) {
+                    self.request_accounts(tui);
+                } else {
+                    tui.switch_account = Some((account, id.to_string(), false));
+                    return Ok(self.handle_exit_mode(app_server, ExitMode::ShutdownFirst).await);
+                }
+            }
+            AppEvent::OpenDaemonMenu => {''')
+    change('app.rs', '    pub exit_reason: ExitReason,',
+           '    pub switch_account: Option<(String, String, bool)>,\n    pub exit_reason: ExitReason,')
+    change('app/startup.rs', '        info.archive_warnings = archive_warnings;',
+           '''        info.archive_warnings = archive_warnings;
+        info.switch_account = tui.switch_account.take();''')
+    change('../../cli/src/main.rs', '    let update_action = exit_info.update_action;',
+           '''    #[cfg(unix)]
+    if !is_fatal && let Some((account, id, automatic)) = &exit_info.switch_account {
+        use std::os::unix::process::CommandExt;
+        let launcher = std::env::var_os("CODEX_INLINE_LAUNCHER")
+            .ok_or_else(|| anyhow::anyhow!("Missing Codex launcher. Resume chat {id}."))?;
+        eprintln!("Resuming {id} with {account}…");
+        let mut next = std::process::Command::new(launcher);
+        if *automatic {
+            next.env("CODEX_INLINE_REBALANCE_TO", account);
+        }
+        let error = next
+            .args(["--account", account, "resume", "--no-daemon", id])
+            .exec();
+        anyhow::bail!("Could not switch accounts. Run codex resume {id}. {error}");
+    }
+    let update_action = exit_info.update_action;''')
+
+
+def patch_drop_cache(patch):
+    change = patch.change
+    # Submitted images outlive their TempPath guards. Keep only Mac drops in
+    # the receiver's session cache so cleanup never needs to scan /tmp.
+    clipboard = 'clipboard_paste.rs'
+    if 'struct PastedImages(' in patch.source(clipboard):
+        change(clipboard, '        Ok(self.register(Self::stage(source, &suffix, Ok)?, source_path))',
+               '''        let drop_dir = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".cache/rdrop")
+                .join(format!("session-{}", std::process::id())))
+            .filter(|dir| source_path.parent() == Some(dir.as_path()));
+        let copy = Self::stage_in(source, &suffix, Ok, drop_dir.unwrap_or_else(std::env::temp_dir))?;
+        Ok(self.register(copy, source_path))''')
+        change(clipboard, '        let (mut tmp, path) = Builder::new()',
+               '''        Self::stage_in(source, suffix, own, std::env::temp_dir())
+    }
+
+    fn stage_in<T>(
+        source: impl std::io::Read,
+        suffix: &str,
+        own: impl FnOnce(tempfile::TempPath) -> std::io::Result<T>,
+        directory: PathBuf,
+    ) -> std::io::Result<T> {
+        let (mut tmp, path) = Builder::new()''')
+        change(clipboard, '            .suffix(suffix)\n            .tempfile()?',
+               '            .suffix(suffix)\n            .tempfile_in(directory)?')
 
 
 def patch_pdf(change, document):

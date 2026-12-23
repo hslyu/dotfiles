@@ -80,6 +80,17 @@ fn set_home(cmd: &mut Command, home: &Path) {
         .env_remove("CODEX_INLINE_HISTORY_HOME");
 }
 
+fn configure_balance(cmd: &mut Command, automatic: bool, resumed: bool) {
+    cmd.env_remove("CODEX_INLINE_REBALANCE_TO")
+        .env_remove("CODEX_INLINE_BALANCE");
+    if (automatic || resumed) && env::var("CODEX_ACCOUNT_BALANCE").as_deref() != Ok("0") {
+        cmd.env(
+            "CODEX_INLINE_BALANCE",
+            if resumed { "resumed" } else { "1" },
+        );
+    }
+}
+
 impl Launcher {
     fn new() -> Result<Self> {
         let home = env::home_dir().context("Cannot find home directory")?;
@@ -174,6 +185,7 @@ impl Launcher {
     }
 
     async fn command(&self, history: bool, media: bool) -> Result<Command> {
+        let account_menu = history && media;
         let media = media && env::var("CODEX_INLINE_MEDIA").as_deref() != Ok("0");
         if !history && !media {
             return Ok(self.native());
@@ -189,7 +201,11 @@ impl Launcher {
         };
         let mut cmd = Command::new(bin);
         cmd.env("CODEX_MANAGED_BY_NPM", "1")
-            .env_remove("CODEX_INLINE_SELECT");
+            .env_remove("CODEX_INLINE_SELECT")
+            .env_remove("CODEX_INLINE_LAUNCHER");
+        if account_menu {
+            cmd.env("CODEX_INLINE_LAUNCHER", self.dir.join("launcher"));
+        }
         if media {
             cmd.env("CODEX_INLINE_MEDIA", "1")
                 .env("CODEX_INLINE_RENDERER", self.dir.join("render.py"));
@@ -221,6 +237,7 @@ impl Launcher {
         let listener = UnixListener::bind(&socket)?;
         symlink(std::path::absolute(preview)?, &home)?;
         set_home(&mut cmd, &home);
+        configure_balance(&mut cmd, true, false);
         let root = self.root.canonicalize()?;
         cmd.env("CODEX_INLINE_SELECT", socket)
             .env("CODEX_SQLITE_HOME", &root)
@@ -364,6 +381,24 @@ impl Launcher {
         let mut cmd = self
             .command(history, mode.interactive && terminal())
             .await?;
+        let resumed = name.is_some()
+            && name == env::var("CODEX_INLINE_REBALANCE_TO").ok().as_deref()
+            && args.first() == Some(&"resume");
+        if history
+            && mode.interactive
+            && name.is_some()
+            && matches!(args, ["resume", "--no-daemon", _])
+            && env_path("CODEX_INLINE_LAUNCHER").is_some()
+            && env_path("CODEX_HOME").and_then(|home| home.canonicalize().ok())
+                != account.canonicalize().ok()
+        {
+            self.refresh_in_background();
+        }
+        configure_balance(
+            &mut cmd,
+            history && mode.interactive && name == Some("auto") && required.is_empty(),
+            resumed && history,
+        );
         if name.is_some() {
             set_home(&mut cmd, &account);
         }

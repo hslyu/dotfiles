@@ -113,7 +113,7 @@ also restore the patch automatically. See [how the npm hook works](codex/inline/
 `oh-my-zsh/apps-local-install.sh`, the Ubuntu installer, and `dotupdate` use
 this same updater. Building requires Python 3, Git, Rust 1.88+ and Cargo (`rustup`),
 Node.js 20+, npm, and native build tools. Display math additionally uses Pillow,
-`pdflatex` (with `IEEEtran`, `amsmath`, `amssymb`, and `preview`), and `pdftoppm`.
+`pdflatex` (with `IEEEtran`, `amsmath`, `amssymb`, `xcolor` or `color`, and `preview`), and `pdftoppm`.
 
 `symlink.sh` links the account configs and installs the Rust launcher when
 Codex and Cargo are available. Use `codex accounts add` to sign in to more
@@ -135,8 +135,10 @@ codex accounts add
 codex accounts import
 ```
 
-With shared history enabled, `codex` checks each login and picks the one with
-the highest remaining percentage across its usage limits. To pin a login, use
+With shared history enabled, `codex` uses cached usage to select a login
+and can switch after a response to balance remaining capacity. Use `/accounts`
+in a chat to choose a login, or `codex accounts --refresh` in a shell to wait
+for updated figures. To pin a login at launch, use
 a shortcut such as `codex-isa.kim`. Its matching home is `~/.codex-isa.kim`.
 
 On Linux, `oh-my-zsh/apps-local-install.sh` also installs or updates the latest

@@ -48,6 +48,7 @@ MATH_THEMES = {
 }
 TEMPLATE = r'''\documentclass[journal]{IEEEtran}
 \usepackage{amsmath,amssymb}
+\IfFileExists{xcolor.sty}{\usepackage{xcolor}}{\usepackage{color}}
 \usepackage[active,tightpage]{preview}
 \setlength\PreviewBorder{1pt}
 \newcommand{\cfg}{\mathsf{cfg}}
@@ -83,6 +84,27 @@ def cached_media(key, kind):
         return hit
     except (OSError, ValueError):
         return None
+
+
+def math_colors(canvas, ink, background):
+    """Map black and paper to the theme, keeping TeX accents visible on dark backgrounds."""
+    from PIL import Image, ImageChops, ImageOps
+    red, green, blue = canvas.split()
+    low = ImageChops.darker(red, ImageChops.darker(green, blue))
+    high = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    # White contributes low, black contributes 255-high, and the remaining
+    # coverage is colored ink. Selection uses all ink, regardless of hue.
+    themed = ImageOps.colorize(high, black=ink, white=background)
+    if high == low:
+        return themed, low
+    chroma = ImageChops.subtract(high, low)
+    # Lift saturated colors (especially pure blue) toward white for contrast.
+    lift = chroma.point(lambda v: round(v * 0.32))
+    channels = []
+    for channel in (red, green, blue):
+        accent = ImageChops.subtract(channel, low).point(lambda v: round(v * 0.55))
+        channels.append(ImageChops.add(accent, lift))
+    return ImageChops.add(themed, Image.merge('RGB', channels)), low
 
 
 def prepare(kind, source, cols, cwd, *, draft_cell=None):
@@ -137,7 +159,7 @@ def prepare(kind, source, cols, cwd, *, draft_cell=None):
             run(['pdftoppm','-singlefile','-r',str(round(180*cell[1]/16*MEDIA_SCALE)),'-png','math.pdf','math'],cwd=work)
             from PIL import ImageOps
             with Image.open(work/'math.png') as original:
-                image = original.convert('L')
+                image = original.convert('RGB')
     else:
         from PIL import ImageOps
         with Image.open(path) as original:
@@ -151,16 +173,17 @@ def prepare(kind, source, cols, cwd, *, draft_cell=None):
     rows=max(1,math.ceil(image.height/cell[1]))
     canvas = Image.new(image.mode, (actual_cols*cell[0], rows*cell[1]), 'white')
     canvas.paste(image, (0, (canvas.height-image.height)//2))
-    if draft:
-        return ImageOps.colorize(canvas, black=ink, white=background)
+    if kind != 'image':
+        canvas, mask = math_colors(canvas, ink, background)
+        if draft:
+            return canvas
     result = dict(key=key, cols=actual_cols, rows=rows, cell=list(cell))
     if kind != 'image':
         # Both painters can swap cached images during a drag without running TeX.
         selected_key = hashlib.sha256(f'selected:{key}'.encode()).hexdigest()[:16]
-        selected = ImageOps.colorize(canvas, black=selection[1], white=selection[0])
+        selected = ImageOps.colorize(mask, black=selection[1], white=selection[0])
         save_media(selected, dict(result, key=selected_key))
         result['selected_key'] = selected_key
-        canvas = ImageOps.colorize(canvas, black=ink, white=background)
     save_media(canvas, result)
     return result
 

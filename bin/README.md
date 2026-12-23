@@ -151,9 +151,13 @@ pastes of one or more absolute Mac file paths. This also works inside tmux.
 - Drop in the Codex composer to attach images and insert quoted server paths
   to other files. The 18-column by 6-row preview strip sits above the text.
   Move the cursor back to edit an attachment. Small panes and terminals
-  without graphics show editable labels. Documents are
-  temporary copies in `~/.cache/rdrop`. Files older than seven days are removed
-  on a later Codex drop. Keep permanent copies using Zsh or Yazi.
+  without graphics show editable labels. Codex keeps documents and submitted
+  image copies under `~/.cache/rdrop/session-<pid>/`. Its running process
+  protects the whole directory. After it exits, files whose access and
+  modification times are both at least seven days old expire at the next check.
+  Old flat cache entries follow the same age rule. Ordinary clipboard pastes
+  and Mac originals are outside this cache. Save permanent copies using Zsh
+  or Yazi before a later chat needs to reopen the local paths.
 
 **An ordinary paste of a matching Mac path can also transfer it.** WezTerm
 20240203 delivers the same paste event in both cases. Type a command first
@@ -185,6 +189,10 @@ from the repository root to test and atomically replace just the receiver.
 ```bash
 bin/install-rdrop
 ```
+
+On hosts with a user systemd manager, the installer enables the daily
+`rdrop-cleanup.timer`. Missed checks run at the next login. Every Codex drop
+also runs the check. Run `rdrop --cleanup` to check now.
 
 Receiver changes apply to the next drop. Only rebuild Yazi or Codex when
 their own integration changes, using `bash yazi/install.sh` or

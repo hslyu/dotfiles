@@ -1,0 +1,8 @@
+[Unit]
+Description=Expire old Codex file drops
+ConditionPathIsDirectory=%h/.cache/rdrop
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/rdrop --cleanup
+NoNewPrivileges=yes

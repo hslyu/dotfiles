@@ -1,3 +1,4 @@
+mod balance;
 mod probe;
 mod settings;
 #[cfg(test)]
@@ -17,7 +18,7 @@ use std::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "Usage: codex accounts [add | import | link | apps]\n       codex --with-app APP[,APP...] [COMMAND]\n       codex-NAME [COMMAND]\n       codex --account EMAIL[:PLAN] [COMMAND]\n       codex --account NAME login --device-auth";
+const USAGE: &str = "Usage: codex accounts [--refresh | add | import | link | apps]\n       codex --with-app APP[,APP...] [COMMAND]\n       codex-NAME [COMMAND]\n       codex --account EMAIL[:PLAN] [COMMAND]\n       codex --account NAME login --device-auth";
 const RESERVED: &[&str] = &[
     "auto",
     "default",
@@ -74,6 +75,7 @@ struct Login {
     key: Option<(String, String)>,
     status: String,
     remaining: f64,
+    measured: bool,
     apps: Option<Vec<String>>,
 }
 
@@ -218,14 +220,14 @@ impl Launcher {
     }
 
     pub async fn best_with_apps(&self, required: &[&str]) -> Result<(PathBuf, String)> {
-        let query = if required.is_empty() {
-            Query::Auto
+        let logins = if required.is_empty() {
+            self.usage_logins(false).await?
         } else {
-            Query::AutoWithApps
+            self.logins(Query::AutoWithApps).await?
         };
         // A strict comparison keeps the first login when remaining usage ties.
         let mut best: Option<Login> = None;
-        for login in self.logins(query).await? {
+        for login in logins {
             if login.remaining <= best.as_ref().map_or(0., |b| b.remaining) {
                 continue;
             }
@@ -375,8 +377,32 @@ impl Launcher {
 
     pub async fn accounts(&self, args: &[&str]) -> Result<()> {
         match args {
-            [] => {
-                for mut login in self.logins(Query::List).await? {
+            ["--refresh-cache"] => return self.refresh_cache().await,
+            ["--balance"] => {
+                let current = crate::env_path("CODEX_HOME").context("No active login")?;
+                if let Some(name) = self.balance_target(&current).await? {
+                    println!("{name}");
+                }
+            }
+            ["--json"] => {
+                // The deferred home is a private symlink. Resolve it before
+                // comparing logins. Unlike the human listing, never relink here.
+                let home = crate::env_path("CODEX_HOME").unwrap_or_else(|| self.root.clone());
+                let current = home.canonicalize()?;
+                let mut rows = Vec::new();
+                for login in self.usage_logins(false).await? {
+                    rows.push(json!({
+                        "name": login.name,
+                        "label": login.label,
+                        "current": login.dir.canonicalize()? == current,
+                        "remaining": login.remaining,
+                        "status": login.status,
+                    }));
+                }
+                println!("{}", Value::Array(rows));
+            }
+            [] | ["--refresh"] => {
+                for mut login in self.usage_logins(!args.is_empty()).await? {
                     if login.name == "default" && !login.email.is_empty() {
                         login.name = self.new_name(&login);
                         save(&self.root.join("accounts/.default"), &json!(login.name))?;

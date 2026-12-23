@@ -38,8 +38,9 @@ available as `codex-native`.
 Python 3, Git, Rust 1.88+ and Cargo (`rustup`), Node.js 20+, npm and native build tools
 (a C/C++ compiler, CMake and pkg-config) are required for a fresh build.
 The updater installs the Rust toolchain required by the Codex source when needed.
-Display math requires Pillow, `pdflatex` with `IEEEtran`, `amsmath`, `amssymb`
-and `preview`, plus `pdftoppm`. On Ubuntu these optional dependencies are:
+Display math requires Pillow, `pdflatex` with `IEEEtran`, `amsmath`, `amssymb`,
+`xcolor` (or basic `color`) and `preview`, plus `pdftoppm`. On Ubuntu install
+the optional dependencies with
 
 ```sh
 sudo apt-get install python3-pil texlive-latex-extra texlive-publishers poppler-utils
@@ -57,6 +58,7 @@ launcher tests from the repository root, use
 
 ```sh
 codex accounts                               # Show logins, remaining usage and shortcuts
+codex accounts --refresh                     # Wait for a fresh usage and identity check
 codex accounts link                          # Repair shortcuts and shared settings
 codex accounts add                           # Sign in repeatedly, then press Ctrl+C to finish
 codex accounts import                        # Import existing local chats into ~/.codex
@@ -87,6 +89,56 @@ with shared history enabled, the sidebar also lists its saved, unarchived
 side chats across logins. Open a side chat to read its messages. They stay
 separate from the main conversation's model context. Use `codex resume --include-non-interactive`
 to include background and scripted sessions.
+
+### Switch accounts in a local chat
+
+With shared history, plain `codex`, `codex resume` and `--account auto`
+balance usage automatically. After a live answer in the main chat, a background
+check compares each login's lowest remaining percentage across its usage
+windows. Checks run at most once every two minutes per UI. A login needs
+at least two percentage points more capacity to trigger a switch. If the
+current login has no remaining capacity, any verified positive balance works.
+While a check runs you can keep typing. A changed turn, an open menu, a draft,
+an active job or a failed current-login check prevents the handoff.
+
+Startup, `codex accounts`, `/accounts` and automatic checks share an owner-only
+usage cache under `~/.cache/codex-inline/balance` (or
+`$XDG_CACHE_HOME/codex-inline/balance`). It records local names, file metadata,
+usage summaries and recent switch targets. Login and configuration changes
+invalidate the sample. A missing or five-minute-old sample requires a fresh
+check. From 90 seconds to five minutes, the launcher returns cached values
+immediately and refreshes them in the background. Every manual or automatic
+switch also starts a background refresh, even for a recent sample. Concurrent
+panes share one refresh. Use `codex accounts --refresh` for current figures.
+
+To spread work across panes, each target is offered once per 90 seconds,
+except when the current login has run out. Refreshing usage preserves these
+reservations. The login with the most capacity can change between checks.
+
+Use `CODEX_ACCOUNT_BALANCE=0 codex` to select once at startup. A named login,
+account shortcut, inherited `CODEX_HOME` or `--with-app` pins the session.
+Use a pinned login for conversations that must stay in one workspace.
+
+With shared history enabled, use `/accounts` in a main chat to check every
+managed login. The current login appears first. The other
+logins are sorted by their smallest remaining percentage across usage windows.
+Select an available login with the arrow keys and Enter. Esc cancels.
+If the menu is over a minute old, selecting refreshes it first.
+
+Manually selecting a login pins it for this session. Both automatic and manual
+switches close the local UI and run
+`codex --account NAME resume --no-daemon THREAD_ID` in the same terminal.
+The thread must already be saved. Finish active turns, clear pending input
+and close temporary side chats before switching. Saved messages and files in
+the working directory remain available. Live processes and launch-only options
+may change. The next prompt can include earlier context under the selected
+login. Its workspace and app permissions apply.
+
+To test with temporary homes and a local provider from the repository root,
+run `python3 codex/test_account_switch.py ~/.cache/codex-inline/active/current ~/.local/share/codex-inline/launcher`.
+Repeat with `--auto`, `--rebalance` and `--draft` to exercise deferred startup,
+quota changes and typing during a probe. Run `python3 codex/test_drop.py ~/.cache/codex-inline/active/current`
+to exercise image and document drops with a mock transfer.
 
 ### Side chat model and reasoning
 
@@ -168,8 +220,8 @@ Overleaf uses its dedicated browser profile and needs no app filter.
 
 ### Login selection
 
-With shared history enabled, each interactive `codex` launch checks up to
-eight logins at a time and selects the one with the highest remaining percentage.
+With shared history enabled, each interactive `codex` launch selects the login
+with the highest remaining percentage. Refreshes check up to eight logins at a time.
 Listing chats across accounts uses the same concurrency limit.
 For each login the launcher uses the lowest percentage across all reported
 windows. For example, 99% left over five hours and 51% left over seven days
@@ -180,7 +232,8 @@ server confirms ordinary usage is allowed, reports no active rate limit and
 shows capacity in every window. A credit balance alone never qualifies a login.
 The launcher skips logins whose usage it cannot verify. If none qualify,
 startup stops.
-You can type or paste during the check. The login stays fixed for the session.
+You can type or paste during the check. After startup, eligible chats use
+[automatic balancing](#switch-accounts-in-a-local-chat).
 
 Use `--account auto` for the same comparison before launch. A named
 `--account`, a shortcut or an inherited `CODEX_HOME` pins a login.
@@ -192,8 +245,8 @@ local socket. The launcher removes them when the CLI exits.
 The launcher caches email and plan labels for up to 24 hours in owner-only
 files under `$XDG_CACHE_HOME/codex-inline/account-labels` (by default
 `~/.cache/codex-inline/account-labels`). Changes to the login file, account
-config or reported plan trigger a fresh lookup. Run `codex accounts` to refresh
-all labels. Usage limits and credentials are never stored in this cache.
+config or reported plan trigger a fresh lookup. Run `codex accounts --refresh` to refresh
+all labels. The label cache contains only identity labels and file metadata.
 
 ## Terminal performance
 
@@ -277,6 +330,11 @@ retry the currently installed npm version. `codex-native` always runs that
 native version.
 
 ## Display math colors
+
+The renderer accepts `\color{blue}` and `\textcolor{red}{...}`. It lightens
+colored accents against dark backgrounds. Selected formulas use a single
+high-contrast foreground and retain their original LaTeX. Run
+`python3 codex/test_render.py` from the repository root to check both views.
 
 The default `gold` preset uses gold text on the WezTerm background.
 Run `CODEX_INLINE_MATH_THEME=terminal codex` to match both colors in

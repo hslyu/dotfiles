@@ -47,7 +47,59 @@ done
 }
 
 #[tokio::test]
-async fn startup_compares_all_live_limits_on_every_launch() -> Result<()> {
+async fn background_balance_shares_one_read_and_rechecks_changed_logins() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let launcher = fixture(tmp.path())?;
+    let first = launcher.root.join("accounts/alpha");
+    let next = launcher.root.join("accounts/beta");
+    for (dir, used) in [(&first, 10), (&next, 12), (&launcher.root, 30)] {
+        mkdir(dir)?;
+        fs::write(dir.join("auth.json"), "fixture")?;
+        fs::write(dir.join("used"), format!("{used}\n"))?;
+    }
+    let alias = tmp.path().join("deferred");
+    symlink(&launcher.root, &alias)?;
+    assert_eq!(
+        launcher.balance_target(&alias).await?.as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(
+        launcher.balance_target(&alias).await?.as_deref(),
+        Some("beta")
+    );
+    assert_eq!(launcher.balance_target(&alias).await?, None);
+    let calls = || {
+        fs::read_to_string(first.join("calls"))
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "usage")
+            .count()
+    };
+    assert_eq!(calls(), 1);
+    let leases = launcher.cache.join("balance/assigned.json");
+    // A refresh must not release the other panes' recent targets.
+    launcher.refresh_cache().await?;
+    assert_eq!(launcher.balance_target(&alias).await?, None);
+    save(&leases, &json!({"beta":0}))?;
+    fs::write(first.join("auth.json"), "replacement")?;
+    fs::write(first.join("used"), "31\n")?;
+    assert_eq!(
+        launcher.balance_target(&alias).await?.as_deref(),
+        Some("beta")
+    );
+    assert_eq!(calls(), 3);
+    let path = launcher.cache.join("balance/usage.json");
+    let mut data = read_json(&path);
+    data["checked"] = json!(0);
+    save(&path, &data)?;
+    fs::write(next.join("used"), "29\n")?;
+    assert_eq!(launcher.balance_target(&alias).await?, None);
+    assert_eq!(calls(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_reuses_usage_until_refresh_and_preserves_preference_order() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let launcher = fixture(tmp.path())?;
     let first = launcher.root.join("accounts/alpha");
@@ -57,28 +109,61 @@ async fn startup_compares_all_live_limits_on_every_launch() -> Result<()> {
         fs::write(dir.join("auth.json"), "fixture")?;
     }
     assert_eq!(launcher.preview(), Some(first.clone()));
+    fs::write(launcher.root.join("auth.json"), "fixture")?;
     fs::write(first.join("used"), "75\n")?;
     fs::write(last.join("used"), "4\n")?;
     assert_eq!(launcher.best_account().await?.0, last);
-    assert_eq!(launcher.best_account().await?.0, last);
     fs::write(last.join("offline"), "")?;
+    assert_eq!(launcher.best_account().await?.0, last);
+    assert_eq!(
+        fs::read_to_string(first.join("calls"))?,
+        "start\naccount\nusage\n"
+    );
+    launcher.usage_logins(true).await?;
     assert_eq!(launcher.best_account().await?.0, first);
     fs::remove_file(last.join("offline"))?;
-    // The previous winner still has capacity. Another login now has more.
-    fs::write(first.join("used"), "2\n")?;
-    assert_eq!(launcher.best_account().await?.0, first);
-    fs::write(last.join("used"), "2\n")?;
-    assert_eq!(launcher.best_account().await?.0, first);
-    fs::write(first.join("used"), "100\n")?;
-    assert_eq!(launcher.best_account().await?.0, last);
+    for (alpha, beta, expected) in [(2, 4, &first), (2, 2, &first), (100, 2, &last)] {
+        fs::write(first.join("used"), format!("{alpha}\n"))?;
+        fs::write(last.join("used"), format!("{beta}\n"))?;
+        launcher.refresh_cache().await?;
+        assert_eq!(launcher.best_account().await?.0, *expected);
+    }
     fs::write(last.join("used"), "100\n")?;
+    launcher.refresh_cache().await?;
     assert!(launcher.best_account().await.is_err());
     // Ties with the primary login favor it, regardless of completion order.
     fs::write(launcher.root.join("used"), "35\n")?;
     fs::write(last.join("used"), "35\n")?;
+    launcher.refresh_cache().await?;
     assert_eq!(launcher.best_account().await?.0, launcher.root);
     fs::write(first.join(".env"), "")?;
     assert!(launcher.preview().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_usage_never_grants_capacity_or_selects_a_cached_path() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let launcher = fixture(tmp.path())?;
+    mkdir(&launcher.root)?;
+    fs::write(launcher.root.join("auth.json"), "private login")?;
+    fs::write(launcher.root.join("used"), "30\n")?;
+    launcher.best_account().await?;
+    let path = launcher.cache.join("balance/usage.json");
+    assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
+    let mut snapshot = read_json(&path);
+    assert!(!snapshot.to_string().contains("private login"));
+    assert!(!snapshot.to_string().contains("@example.org"));
+    snapshot["rows"][0]["left"] = json!(150);
+    save(&path, &snapshot)?;
+    assert_eq!(launcher.usage_logins(false).await?[0].remaining, 70.);
+    fs::write(launcher.root.join("config.toml"), "# new settings")?;
+    fs::write(launcher.root.join("used"), "45\n")?;
+    assert_eq!(launcher.usage_logins(false).await?[0].remaining, 55.);
+    fs::write(launcher.root.join("offline"), "")?;
+    launcher.usage_logins(true).await?;
+    assert!(launcher.best_account().await.is_err());
     Ok(())
 }
 
@@ -147,6 +232,7 @@ async fn plan_change_refreshes_the_label_without_a_second_server() -> Result<()>
     fs::write(launcher.root.join("used"), "3\n")?;
     for plan in ["sci", "edu", "edu"] {
         fs::write(launcher.root.join("plan"), format!("{plan}\n"))?;
+        launcher.refresh_cache().await?;
         assert_eq!(
             launcher.best_account().await?.1,
             format!("{plan}@example.org")
@@ -170,7 +256,7 @@ fn credits_alone_never_qualify_for_automatic_selection() {
             let mut login = Login::default();
             login.usage(&report, Query::Auto);
             assert_eq!(login.remaining > 0., allowed == true && used == 0);
-            assert!(login.status.is_empty());
+            assert!(!login.status.is_empty());
         }
     }
 }

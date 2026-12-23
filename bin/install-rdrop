@@ -13,3 +13,13 @@ rustc --edition=2021 -Copt-level=s -Clto -Cpanic=abort -Cstrip=symbols \
     "$src" -o "$stage/rdrop"
 chmod 755 "$stage/rdrop"
 mv -T "$stage/rdrop" "$dest/rdrop"
+
+if systemctl --user show-environment >/dev/null 2>&1; then
+    units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$units"
+    install -m 644 "$(dirname "$src")"/rdrop-cleanup.{service,timer} "$units/"
+    systemctl --user daemon-reload
+    systemctl --user enable --now rdrop-cleanup.timer
+else
+    echo "No user systemd available. Codex drops will still trigger cleanup." >&2
+fi

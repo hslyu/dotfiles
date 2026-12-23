@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent / 'inline'
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'codex-inline'
 PATCH_FILES = (
     'patch.py',
+    'account_switch.rs',
     'dispatch.rs',
     'model_steps.rs',
     'frame_output.rs',

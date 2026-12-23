@@ -186,6 +186,7 @@ impl App {
         tui.rdrop_pending += 1;
         tokio::spawn(async move {
             let result = tokio::process::Command::new(helper)
+                .env("RDROP_CODEX_PID", std::process::id().to_string())
                 .args(["--codex", &text])
                 .output()
                 .await;

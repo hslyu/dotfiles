@@ -10,7 +10,7 @@ use std::{fs, os::unix::fs::MetadataExt, path::Path, process::Stdio, time::Durat
 use tokio::time::timeout;
 
 // Detect replaced logins and changed provider settings without opening credentials.
-fn label_key(home: &Path) -> Option<Value> {
+pub(super) fn label_key(home: &Path) -> Option<Value> {
     let stamp = |file: &str| {
         let m = home.join(file).metadata().ok()?;
         Some(json!([
@@ -47,7 +47,7 @@ fn window(w: &Value, left: f64) -> String {
 }
 
 impl Login {
-    fn cached_label(path: &Path, key: &Value) -> Option<Self> {
+    pub(super) fn cached_label(path: &Path, key: &Value) -> Option<Self> {
         let age = path.metadata().ok()?.modified().ok()?.elapsed().ok()?;
         if age >= Duration::from_secs(24 * 3600) {
             return None;
@@ -93,20 +93,20 @@ impl Login {
             };
             let left = (100. - used).max(0.);
             remaining = Some(remaining.unwrap_or(100.).min(left));
-            if query == Query::List {
+            if matches!(query, Query::List | Query::Auto) {
                 details.push(window(w, left));
             }
         }
         // Credits and their spending cap are independent of included usage.
-        self.remaining = if allowed == Some(true)
-            && !limited
-            && matches!(limits["limitId"].as_str(), None | Some("" | "codex"))
-        {
+        self.measured = allowed.is_some()
+            && remaining.is_some()
+            && matches!(limits["limitId"].as_str(), None | Some("" | "codex"));
+        self.remaining = if self.measured && allowed == Some(true) && !limited {
             remaining.unwrap_or_default()
         } else {
             0.
         };
-        if query != Query::List {
+        if !matches!(query, Query::List | Query::Auto) {
             return;
         }
         if remaining.is_none() {
@@ -229,7 +229,7 @@ impl Launcher {
         let probes = self.homes()?.into_iter().map(|(name, dir)| async move {
             let mut info = self.probe(&name, &dir, query).await.unwrap_or_default();
             // A failed live probe may still be signed in. Only the listing needs this fallback.
-            if query == Query::List && info.status.is_empty() {
+            if matches!(query, Query::List | Query::Auto) && info.status.is_empty() {
                 let mut cmd = self.for_account(&dir);
                 cmd.args(["login", "status"])
                     .stdin(Stdio::null())
