@@ -329,7 +329,11 @@ and shared history support before starting. Use `codex-update --no-upgrade` to
 retry the currently installed npm version. `codex-native` always runs that
 native version.
 
-## Display math colors
+## Display math labels and colors
+
+Place `\tag{16}` after the expression or `\end{aligned}` to show (16) beside
+the formula. Use `\tag*{A}` to show A without parentheses. Copying the
+formula preserves the original tag.
 
 The renderer accepts `\color{blue}` and `\textcolor{red}{...}`. It lightens
 colored accents against dark backgrounds. Selected formulas use a single
@@ -340,7 +344,9 @@ The default `gold` preset uses gold text on the WezTerm background.
 Run `CODEX_INLINE_MATH_THEME=terminal codex` to match both colors in
 `wezterm/wezterm.lua`. The `mint` preset keeps the terminal background,
 while `lavender` adds a tinted background. Unrecognized values fall back
-to `gold`. Each palette has its own math cache.
+to `gold`. Each palette has its own math cache. Resizing a pane reuses
+the full-size formula whenever it fits. Narrower panes cache a scaled
+copy separately.
 
 ## Copying display math
 

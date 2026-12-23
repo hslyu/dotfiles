@@ -39,6 +39,7 @@ def tmux_geometry():
     return None
 
 MEDIA_SCALE = 0.7
+MAX_COLS = 240
 # Background and ink for display math, based on wezterm/wezterm.lua.
 MATH_THEMES = {
     'terminal': ('#282c34', '#ffffff'),
@@ -46,6 +47,8 @@ MATH_THEMES = {
     'gold': ('#282c34', '#f0c674'),
     'lavender': ('#332f40', '#e1c7f5'),
 }
+# Tight previews use inline math. Use amsmath's tag formatter directly
+# because its display-only \tag command rejects this context.
 TEMPLATE = r'''\documentclass[journal]{IEEEtran}
 \usepackage{amsmath,amssymb}
 \IfFileExists{xcolor.sty}{\usepackage{xcolor}}{\usepackage{color}}
@@ -55,6 +58,9 @@ TEMPLATE = r'''\documentclass[journal]{IEEEtran}
 \newcommand{\E}{\mathbb E}
 \newcommand{\R}{\mathbb R}
 \begin{document}\begin{preview}
+\makeatletter
+\renewcommand{\tag}{\quad\maketag@@}
+\makeatother
 $\displaystyle %s$
 \end{preview}\end{document}
 '''
@@ -68,12 +74,14 @@ def pillow():
     Image.MAX_IMAGE_PIXELS = 16_000_000
     return Image
 
-def cached_media(key, kind):
+def cached_media(key, kind, cols):
     # Both files must survive cache eviction for a drag to work.
     directory = CACHE/key
     try:
         hit = json.loads((directory/'media.json').read_text())
         if not isinstance(hit, dict) or hit.get('key') != key or not (directory/'image.png').is_file():
+            return None
+        if not isinstance(hit.get('cols'), int) or not 0 < hit['cols'] <= cols:
             return None
         if kind != 'image':
             selected = hashlib.sha256(f'selected:{key}'.encode()).hexdigest()[:16]
@@ -113,7 +121,7 @@ def prepare(kind, source, cols, cwd, *, draft_cell=None):
         raise ValueError('Invalid formula preview')
     cell = draft_cell if draft else (tmux_geometry() if os.environ.get('TMUX') else CELL)
     if cell is None: raise ValueError('Native tmux Sixel support and valid cell dimensions are required')
-    cols = max(1 if draft else 24, min(cols, 240))
+    cols = max(1 if draft else 24, min(cols, MAX_COLS))
     # Hash the complete display so $$x$$ and \[x\] keep distinct copy text.
     identity = source
     if kind == 'display_math':
@@ -146,8 +154,18 @@ def prepare(kind, source, cols, cwd, *, draft_cell=None):
             selection = ('#f8f8f2', '#282a36')
             identity = f'{background}:{ink}:{selection}:{identity}'
     if not draft:
-        key = hashlib.sha256(f'v3:{kind}:{cols}:{cell}:{MEDIA_SCALE}:{identity}'.encode()).hexdigest()[:16]
-        hit = cached_media(key, kind)
+        def media_key(width):
+            return hashlib.sha256(f'v3:{kind}:{width}:{cell}:{MEDIA_SCALE}:{identity}'.encode()).hexdigest()[:16]
+
+        # A formula that fits at full size is identical in every wider pane.
+        # Keep scaled-down copies separate so they never replace the original.
+        key = media_key(cols)
+        full_key = media_key(MAX_COLS) if kind != 'image' and cols < MAX_COLS else key
+        if full_key != key:
+            hit = cached_media(full_key, kind, cols)
+            if hit is not None:
+                return hit
+        hit = cached_media(key, kind, cols)
         if hit is not None:
             return hit
     Image = pillow()
@@ -160,6 +178,8 @@ def prepare(kind, source, cols, cwd, *, draft_cell=None):
             from PIL import ImageOps
             with Image.open(work/'math.png') as original:
                 image = original.convert('RGB')
+            if not draft and image.width <= cols * cell[0]:
+                key = full_key
     else:
         from PIL import ImageOps
         with Image.open(path) as original:
@@ -235,7 +255,7 @@ def encode_sixel(image):
 def paint(key,top,rows,tmux,cols=None):
     if not re.fullmatch(r'[a-f0-9]{16}',key): raise ValueError('Invalid media key')
     if not 0<=top<30 or not 1<=rows<=30: raise ValueError('Invalid image slice')
-    if cols is not None and not 1<=cols<=240: raise ValueError('Invalid image width')
+    if cols is not None and not 1<=cols<=MAX_COLS: raise ValueError('Invalid image width')
     directory=CACHE/key
     metadata=json.loads((directory/'media.json').read_text())
     source_cell=metadata.get('cell',[8,16])

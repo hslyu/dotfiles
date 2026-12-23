@@ -49,6 +49,35 @@ class MathRendering(unittest.TestCase):
                 with patch.object(render, 'run', side_effect=AssertionError('expected cache hit')):
                     self.assertEqual(info, render.prepare('display_math', source, 90, '.'))
 
+    def test_tagged_aligned_display(self):
+        body = r"""\begin{aligned}
+J_\pi(X) &= \mathbb E_{\mathcal U}[R(X,\mathcal U)]\\
+&\approx \underbrace{\frac1D\sum_{d=1}^D R(X,\mathcal U_d)}_{\overline J_\pi(X)}.
+\end{aligned}"""
+
+        def display(label):
+            return render.prepare('display_math', '\\[\n' + body + label + '\n\\]', 90, '.')
+
+        plain = self.read(display('')['key'])
+        tagged = display('\n' + r'\tag{16}')
+        starred = display('\n' + r'\tag*{(16)}')
+        self.assertGreater(self.read(tagged['key']).width, plain.width)
+        self.assertNotEqual(tagged['key'], starred['key'])
+        for key in ('key', 'selected_key'):
+            self.assertEqual(self.read(tagged[key]), self.read(starred[key]))
+
+    def test_resize_reuses_only_formulas_that_fit(self):
+        source = r'\[\underbrace{a+b+c+d+e+f+g+h+i+j+k+l+m+n}_{S}\tag{16}\]'
+        full = render.prepare('display_math', source, 90, '.')
+        self.assertGreater(full['cols'], 28)
+        small = render.prepare('display_math', source, 28, '.')
+        self.assertLessEqual(small['cols'], 28)
+        self.assertNotEqual(small['key'], full['key'])
+        with patch.object(render, 'run', side_effect=AssertionError('unexpected TeX invocation')):
+            for width in (full['cols'], 91, 240):
+                self.assertEqual(render.prepare('display_math', source, width, '.'), full)
+            self.assertEqual(render.prepare('display_math', source, 28, '.'), small)
+
     def test_preview_and_copy_identity(self):
         body = r'x+\textcolor{red}{y}'
         draft = render.prepare('math', body, 90, '.', draft_cell=(22, 48))

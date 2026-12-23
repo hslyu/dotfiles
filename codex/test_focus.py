@@ -34,7 +34,21 @@ wire_api = "responses"
 """)
     thread = str(uuid.uuid4())
     stamp = '2026-01-03T01:02:03Z'
-    text = "Before\n\n$$x_1 + x_2$$\n\nBetween\n\n$$y^2$$\n\nAfter"
+    text = r"""Before
+
+\[
+\begin{aligned}
+J(X)&=\mathbb E[R(X)]\\
+&\approx\frac1D\sum_{d=1}^D R_d(X).
+\end{aligned}
+\tag{16}
+\]
+
+Between
+
+$$y^2$$
+
+After"""
     rows = [
         ('session_meta', dict(id=thread, timestamp=stamp, cwd=str(root), originator='codex',
                               cli_version='0.179.0', source='cli', model_provider='fixture')),
