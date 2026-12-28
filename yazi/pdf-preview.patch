@@ -2503,7 +2503,7 @@ index eb46e2b..83eb422 100644
 +				input.replace_str(&str)?;
 +			}
 +		} else if self.app.core.layer() == Layer::Mgr
-+			&& str.starts_with('/')
++			&& ["/", "'/", "\"/", "file:///"].iter().any(|p| str.starts_with(*p))
 +			&& str.len() <= 65536
 +			&& std::env::var_os("SSH_CONNECTION").is_some()
 +			&& self.app.core.mgr.cwd().is_regular()
@@ -2518,7 +2518,7 @@ index eb46e2b..83eb422 100644
 +					Ok(out) if out.status.code() == Some(2) => return,
 +					Ok(out) if out.status.success() =>
 +						(MessageLevel::Info, String::from_utf8_lossy(&out.stdout).trim().to_owned()),
-+					Ok(_) => (MessageLevel::Error, "Could not receive files from Mac".into()),
++					Ok(_) => (MessageLevel::Error, "Could not receive files over SSH".into()),
 +					Err(e) => (MessageLevel::Error, e.to_string()),
 +				};
 +				NotifyProxy::push(MessageOpt {

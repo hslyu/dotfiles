@@ -39,6 +39,29 @@ class RscpTests(unittest.TestCase):
                 self.assertEqual(rscp.main(), status)
             return run.call_args.args[0], [call.args[1] for call in mux.call_args_list]
 
+    def test_clipboard_uses_one_noninteractive_tunnel(self):
+        command, actions = self.transfer(['--clipboard-png'])
+        self.assertEqual(actions, ['forward', 'cancel'])
+        self.assertEqual(command[-4:], ['-oBatchMode=yes', '-T', 'localhost', 'sh -s'])
+        self.assertNotIn('-X', command)
+        _, actions = self.transfer(['--clipboard-png'], error=subprocess.TimeoutExpired('ssh', 15))
+        self.assertEqual(actions, ['forward', 'cancel'])
+
+    def test_wayland_clipboard_uses_raw_png_and_no_display(self):
+        with tempfile.TemporaryDirectory() as directory:
+            uname = Path(directory) / 'uname'
+            uname.write_text('#!/bin/sh\necho Linux\n')
+            uname.chmod(0o700)
+            helper = Path(directory) / 'wl-paste'
+            helper.write_text("""#!/bin/sh
+test -z "$DISPLAY" && test "$*" = "--no-newline --type image/png" || exit 1
+printf '\\211PNG\\000\\377'
+""")
+            helper.chmod(0o700)
+            env = dict(PATH=directory + os.pathsep + os.defpath, WAYLAND_DISPLAY='wayland-test')
+            output = subprocess.check_output(['sh', '-s'], env=env, input=rscp.CLIPBOARD_PNG.encode())
+            self.assertEqual(output, b'\x89PNG\x00\xff')
+
     def test_drops_share_one_tunnel_and_only_compress_text_batches(self):
         for files, compress in [(['a.txt', 'b.CSV'], True), (['a.txt', 'b.png'], False)]:
             command, actions = self.transfer(['--drop-batch', *files])

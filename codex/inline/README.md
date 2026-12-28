@@ -138,7 +138,8 @@ To test with temporary homes and a local provider from the repository root,
 run `python3 codex/test_account_switch.py ~/.cache/codex-inline/active/current ~/.local/share/codex-inline/launcher`.
 Repeat with `--auto`, `--rebalance` and `--draft` to exercise deferred startup,
 quota changes and typing during a probe. Run `python3 codex/test_drop.py ~/.cache/codex-inline/active/current`
-to exercise image and document drops with a mock transfer.
+to test [SSH file drops and Ctrl+V](../../bin/README.md#unix-file-drops-over-ssh)
+with a simulated client and no server display.
 
 ### Side chat model and reasoning
 

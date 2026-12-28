@@ -306,6 +306,7 @@ def apply(root, dispatch=None):
         document=patch.source('app/sidebar_document.rs')
         patch_dispatch(patch, dispatch)
         patch_drop_cache(patch)
+        patch_ssh_clipboard(patch)
         patch_pdf(change, document)
         patch_account_switch(patch)
         sidebar=(Path(__file__).parent/'sidebar_pdf.rs').read_text()
@@ -1171,9 +1172,72 @@ def patch_account_switch(patch):
     let update_action = exit_info.update_action;''')
 
 
+def patch_ssh_clipboard(patch):
+    # Reuse the cancellable image worker and its bounded raw PNG reader. Never
+    # open the server desktop on SSH, even if DISPLAY happens to be set.
+    job = 'clipboard_paste/image_job.rs'
+    if not (patch.root / job).is_file():
+        return
+    change = patch.change
+    change('terminal_capabilities.rs', '''pub(crate) fn needs_image_paste_worker() -> bool {
+    is_wsl_session()''', '''pub(crate) fn needs_image_paste_worker() -> bool {
+    (cfg!(target_os = "linux") && is_ssh_session()) || is_wsl_session()''')
+    # A Wayland clipboard reader may need to take focus momentarily. Keep
+    # the worker's checks for a changed draft, thread, overlay or resume.
+    change('chatwidget/clipboard.rs', '|| matches!(event, TuiEvent::FocusLost | TuiEvent::Resume)',
+           '''|| matches!(event, TuiEvent::Resume)
+            || (matches!(event, TuiEvent::FocusLost)
+                && !crate::terminal_capabilities::is_ssh_session())''')
+    change(job, 'let deadline = Instant::now() + TIMEOUT;', '''let ssh = crate::terminal_capabilities::is_ssh_session();
+        let timeout = if ssh { Duration::from_secs(20) } else { TIMEOUT };
+        let deadline = Instant::now() + timeout;''')
+    change(job, 'frames.schedule_frame_in(TIMEOUT);', 'frames.schedule_frame_in(timeout);')
+    change(job, '''let result = super::read_clipboard_images(active)
+                    .and_then(|images| super::stage_images(images, own));
+                #[cfg(target_os = "linux")]
+                let result = result.or_else(|err| {
+                    let png = super::try_wsl_clipboard_fallback(err, deadline, &cancel)?;
+                    PastedImages::stage(png.as_slice(), ".png", own).map_err(PasteImageError::from)
+                });''', '''let native = || super::read_clipboard_images(active)
+                    .and_then(|images| super::stage_images(images, own));
+                #[cfg(not(target_os = "linux"))]
+                let result = native();
+                #[cfg(target_os = "linux")]
+                let result = {
+                    let stage = |png: Vec<u8>| PastedImages::stage(png.as_slice(), ".png", own)
+                        .map_err(PasteImageError::from);
+                    if ssh {
+                        ssh_png(deadline, &cancel).and_then(stage)
+                    } else {
+                        native().or_else(|err| {
+                            super::try_wsl_clipboard_fallback(err, deadline, &cancel).and_then(stage)
+                        })
+                    }
+                };''')
+    patch.edits[job] += '''
+#[cfg(target_os = "linux")]
+fn ssh_png(deadline: Instant, cancel: &CancellationToken) -> Result<Vec<u8>, PasteImageError> {
+    let home = std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("missing HOME"))?;
+    let mut command = tokio::process::Command::new(std::path::PathBuf::from(home).join(".local/bin/rscp"));
+    command.arg("--clipboard-png");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let png = runtime.block_on(super::wsl_image::read_command(
+        command, deadline, cancel, super::MAX_PASTED_IMAGE_BYTES,
+    ))?.ok_or_else(|| PasteImageError::ClipboardUnavailable(
+        "check the ropen connection and the client clipboard tools".into(),
+    ))?;
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(&png), image::ImageFormat::Png);
+    reader.into_dimensions().map_err(|_| PasteImageError::NoImage(
+        "copy a screenshot on the SSH client first".into(),
+    ))?;
+    Ok(png)
+}
+'''
+
+
 def patch_drop_cache(patch):
     change = patch.change
-    # Submitted images outlive their TempPath guards. Keep only Mac drops in
+    # Submitted images outlive their TempPath guards. Keep only SSH drops in
     # the receiver's session cache so cleanup never needs to scan /tmp.
     clipboard = 'clipboard_paste.rs'
     if 'struct PastedImages(' in patch.source(clipboard):
@@ -1231,7 +1295,7 @@ def patch_pdf(change, document):
     # Startup editing is deliberately local. Wait for the live composer before
     # fetching files, and require a fresh submit after attachments are visible.
     change('startup_draft_input.rs', '                    self.bottom_pane.handle_paste(text);',
-           """                    if crate::app::App::is_mac_drop(&text) {
+           """                    if crate::app::App::is_drop_candidate(&text) {
                         tui.startup_drops.push(text);
                     } else {
                         self.bottom_pane.handle_paste(text);

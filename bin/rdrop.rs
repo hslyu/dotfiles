@@ -78,50 +78,130 @@ fn cleanup() -> io::Result<()> {
     Ok(())
 }
 
-// ropen uses the first 24 lowercase hex digits of its cache key. A preview
-// may be in a subdirectory, so check the full path's components in paths().
-fn allowed_home_path(relative: &str) -> bool {
-    // Mac volumes normally ignore case. Do not let "library" bypass the filter.
-    let root = relative.split_once('/').map_or(relative, |(root, _)| root);
-    if !root.eq_ignore_ascii_case("Library") {
-        return true;
-    }
-    let Some((key, file)) = relative
-        .strip_prefix("Library/Caches/ropen/")
-        .and_then(|path| path.split_once('/'))
-    else {
-        return false;
-    };
-    !file.is_empty()
-        && key.len() == 24
-        && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+// Only the preview file below a ropen cache ID may cross a protected cache root.
+fn preview_file(path: &str) -> Option<&str> {
+    let (key, file) = path.split_once('/')?;
+    (key.len() == 24 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(file)
 }
 
-fn paths(text: &str) -> Option<Vec<PathBuf>> {
-    if text.len() > 65536 || text.chars().any(char::is_control) {
+// The terminal cannot distinguish file drops from ordinary text pastes.
+// Accept custom mounts, but not system data, other users' homes or dotfiles.
+fn allowed(rel: &str, user: &str) -> bool {
+    let Some((root, rest)) = rel.split_once('/') else {
+        return false; // Includes slash commands.
+    };
+    let visible = |s: &str| {
+        s.split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+    };
+    if root.eq_ignore_ascii_case("Users") || root == "home" {
+        let Some((owner, file)) = rest.split_once('/') else {
+            return false;
+        };
+        if owner != user || !visible(owner) {
+            return false;
+        }
+        // Case-insensitive Mac volumes must not bypass the Library filter.
+        let top = file.split_once('/').map_or(file, |(top, _)| top);
+        if root == "home" && top == ".cache" {
+            return file
+                .strip_prefix(".cache/ropen/")
+                .and_then(preview_file)
+                .is_some_and(visible);
+        }
+        if root != "home" && top.eq_ignore_ascii_case("Library") {
+            return file
+                .strip_prefix("Library/Caches/ropen/")
+                .and_then(preview_file)
+                .is_some_and(visible);
+        }
+        return visible(file);
+    }
+    let path = rel.strip_prefix("private/").unwrap_or(rel);
+    let system = [
+        "etc/",
+        "proc/",
+        "sys/",
+        "dev/",
+        "boot/",
+        "root/",
+        "System/",
+        "Library/",
+        "var/root/",
+        "var/lib/",
+        "run/secrets/",
+    ];
+    visible(rel) && !system.iter().any(|prefix| path.starts_with(prefix))
+}
+
+// Decode only local file URIs. Percent escapes in ordinary filenames are literal.
+fn file_uri(uri: &str) -> Option<String> {
+    let mut bytes = uri.strip_prefix("file://")?.bytes();
+    let mut path = Vec::with_capacity(bytes.len());
+    while let Some(b) = bytes.next() {
+        path.push(if b == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else {
+            b
+        });
+    }
+    String::from_utf8(path).ok()
+}
+
+// WezTerm SpacesOnly escapes spaces and leaves all other bytes literal.
+// Some terminals instead enclose each complete path in quotes.
+fn take_path(input: &str) -> Option<(String, &str)> {
+    if input.starts_with(['\'', '"']) {
+        let quote = input.chars().next()?;
+        let (first, mut rest) = input[1..].split_once(quote)?;
+        let mut name = first.to_owned();
+        // Single quotes inside a shell-quoted filename use the sequence '\''.
+        if quote == '\'' {
+            while let Some(tail) = rest.strip_prefix("\\''") {
+                let (part, next) = tail.split_once(quote)?;
+                name.push(quote);
+                name.push_str(part);
+                rest = next;
+            }
+        }
+        if !rest.is_empty() && !rest.starts_with(' ') {
+            return None;
+        }
+        return Some((name, rest));
+    }
+    let end = input
+        .match_indices(' ')
+        .find(|(i, _)| !input[..*i].ends_with('\\'))
+        .map_or(input.len(), |(i, _)| i);
+    let (word, rest) = input.split_at(end);
+    let name = if word.starts_with("file:///") {
+        file_uri(word)?
+    } else {
+        word.replace("\\ ", " ")
+    };
+    Some((name, rest))
+}
+
+fn paths(mut text: &str) -> Option<Vec<PathBuf>> {
+    if text.is_empty() || text.len() > 65536 {
         return None;
     }
     let user = env::var("ROPEN_USER").or_else(|_| env::var("USER")).ok()?;
-    let home = format!("/Users/{user}/");
-    // SpacesOnly escapes spaces and leaves every other byte literal. A NUL
-    // placeholder is unambiguous because we reject control characters first.
-    let words = text.replace("\\ ", "\0");
     let mut files = Vec::new();
-    for word in words.split(' ') {
-        let name = word.replace('\0', " ");
+    while !text.is_empty() {
+        let (name, rest) = take_path(text)?;
         let rel = name.strip_prefix('/')?;
-        let tmp = rel.strip_prefix("private/").unwrap_or(rel);
-        let allowed = name.strip_prefix(&home).is_some_and(allowed_home_path)
-            || rel.starts_with("Volumes/")
-            || (tmp.starts_with("var/folders/") && tmp.contains("/T/TemporaryItems/NSIRD_"));
-        if !allowed
-            || files.len() >= 128
-            || rel.split('/').any(|s| s.is_empty() || s.starts_with('.'))
+        if files.len() >= 128
+            || name.chars().any(char::is_control)
+            || !allowed(rel, &user)
             || Path::new(&name).try_exists().ok()?
         {
             return None;
         }
         files.push(PathBuf::from(rel));
+        text = rest.trim_start_matches(' ');
     }
     Some(files)
 }
@@ -163,7 +243,7 @@ fn receive(files: &[PathBuf], codex: bool) -> io::Result<()> {
             .stdin(Stdio::null())
             .status()?;
         if !status.success() {
-            return Err(io::Error::other("Mac transfer failed"));
+            return Err(io::Error::other("SSH transfer failed"));
         }
         if !files
             .iter()
@@ -302,7 +382,6 @@ fn wezterm_paths() {
     assert_eq!(files[1], Path::new("Volumes/Disk/b.txt"));
     for invalid in [
         "/etc/passwd",
-        "/home/me/file",
         "/Volumes/a/../b",
         "/Volumes/a/.env",
         "/Volumes/a/one two",
@@ -311,4 +390,64 @@ fn wezterm_paths() {
     ] {
         assert!(paths(invalid).is_none(), "{invalid}");
     }
+}
+
+#[test]
+fn unix_drops() {
+    let user = env::var("ROPEN_USER")
+        .or_else(|_| env::var("USER"))
+        .unwrap();
+    let home = format!("/home/{user}");
+    let preview = format!("{home}/.cache/ropen/0123456789abcdef01234567/a.pdf");
+    let files = paths(&format!(
+        r#"{home}/Pictures/화면\ 캡처.png '/mnt/project A/raw.binary' "/scratch/results/final output" file:///data/a%20b%23%25 {preview} "#
+    )).unwrap();
+    assert_eq!(files.len(), 5);
+    assert_eq!(
+        paths(r"'/tmp/it'\''s here' ").unwrap()[0],
+        Path::new("tmp/it's here")
+    );
+    assert_eq!(
+        files[0],
+        Path::new(&format!("home/{user}/Pictures/화면 캡처.png"))
+    );
+    assert_eq!(files[1], Path::new("mnt/project A/raw.binary"));
+    assert_eq!(files[2], Path::new("scratch/results/final output"));
+    assert_eq!(files[3], Path::new("data/a b#%"));
+    assert_eq!(files[4], Path::new(&preview[1..]));
+    assert!(paths(&format!("{home}/.ssh/id_ed25519")).is_none());
+    assert!(paths(&format!("{home}/.cache/ropen/bad/a")).is_none());
+    assert!(paths(&format!("{home}-other/Pictures/a")).is_none());
+    assert!(paths(&format!(
+        "{home}/.cache/ropen/0123456789abcdef01234567/../bad"
+    ))
+    .is_none());
+    for invalid in [
+        "",
+        "/status",
+        "/review /tmp/query",
+        "/proc/self/environ",
+        "/private/etc/shadow",
+        "/users/other/library/Mail/secret",
+        "/run/secrets/key",
+        "/dev/zero",
+        "/scratch/.git/key",
+        "/scratch//file",
+        "/scratch/../file",
+        "'/scratch/open",
+        "'/scratch/a'junk",
+        "file://other/tmp/a",
+        "file:///tmp/x%00y",
+        "file:///tmp/a%0Ab",
+        "file:///tmp/%2e%2e/etc/passwd",
+        "file:///tmp/%xy",
+        "file:///tmp/%ff",
+        "/tmp/a /etc/hosts",
+    ] {
+        assert!(paths(invalid).is_none(), "{invalid:?}");
+    }
+    assert!(paths(&"/scratch/drop.bin ".repeat(128)).is_some());
+    assert!(paths(&"/scratch/drop.bin ".repeat(129)).is_none());
+    assert!(paths(&format!("/scratch/{}", "x".repeat(65536))).is_none());
+    assert!(paths(env::current_exe().unwrap().to_str().unwrap()).is_none());
 }

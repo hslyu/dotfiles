@@ -137,11 +137,14 @@ directory is expanded on the connected computer instead. `-r` copies
 directories. `ROPEN_USER` and `ROPEN_CONTROL` select the local user and connection;
 `ROPEN_PORT` and optional `ROPEN_HOST` still support manually configured tunnels.
 
-## WezTerm file drops on Linux over SSH
+## Unix file drops over SSH
 
-Use the Mac connection described above with the default WezTerm
-`quote_dropped_files = "SpacesOnly"`. The patched programs recognize bracketed
-pastes of one or more absolute Mac file paths. This also works inside tmux.
+Connect from Linux or macOS to a Linux server using the `ropen` setup above.
+Drop regular files of any type, including binaries and files without extensions.
+The terminal must send bracketed paste events, including inside tmux. WezTerm's
+default `quote_dropped_files = "SpacesOnly"`, individually quoted absolute paths
+and local `file:///` URIs are supported. For example, one paste can contain
+`/home/alice/Plot\ 1.png '/mnt/USB Drive/LICENSE' file:///tmp/raw%20data.bin`.
 
 - At an empty Zsh prompt, drop to copy into the working directory. With a
   command already on the line, the original paste widget inserts its arguments.
@@ -156,29 +159,47 @@ pastes of one or more absolute Mac file paths. This also works inside tmux.
   protects the whole directory. After it exits, files whose access and
   modification times are both at least seven days old expire at the next check.
   Old flat cache entries follow the same age rule. Ordinary clipboard pastes
-  and Mac originals are outside this cache. Save permanent copies using Zsh
+  and client originals are outside this cache. Save permanent copies using Zsh
   or Yazi before a later chat needs to reopen the local paths.
 
-**An ordinary paste of a matching Mac path can also transfer it.** WezTerm
-20240203 delivers the same paste event in both cases. Type a command first
-to insert a literal path in Zsh. Use this only on trusted servers. The helper
-accepts visible files under `/Users/$ROPEN_USER` (default `$USER`), `/Volumes`,
-and temporary macOS capture paths under
-`/var/folders/.../T/TemporaryItems/NSIRD_*` or their `/private` equivalents.
-Inside the Mac user's `Library`, only paths under
-`Library/Caches/ropen/<cache ID>/` are accepted. The ID must be 24 lowercase
-hexadecimal digits. This lets you drop a preview back onto the server.
-Hidden components, traversal, control characters and paths already present
-on Linux bypass the receiver. Drop regular files only, up to 128 in a
-64 KiB paste. Use `rscp -r` for directories.
+**Pasting a matching path can also transfer a file.** The terminal sends
+the same event for both actions. Only use this on trusted servers. To insert
+a literal path in Zsh, type the command first. In Codex, paste a sentence
+that includes the path. Paths already present on the server bypass transfer.
+
+The receiver accepts visible files under the client's `/home/$ROPEN_USER`
+or `/Users/$ROPEN_USER` (default `$USER`), temporary directories and custom
+mounts. It excludes dotfiles, traversal, control characters and sensitive
+roots such as `/etc`, `/proc` and `/dev`. Only `ropen/<24 lowercase hex digits>/`
+previews are accepted within the Linux user's `.cache` or the Mac user's
+`Library/Caches`. Other Mac user Library paths are excluded. The receiver
+checks the path spelling and trusts the client filesystem. A batch can contain up to 128 files in 64 KiB.
+Use `rscp` for explicit transfers and `rscp -r` for directories.
 
 The Rust helper uses the existing `rscp` tunnel and one rsync session per
 batch. Text-only batches of recognized formats use SSH compression. Mixed
 batches and media use the regular transport. Both ends need rsync.
-A private staging directory
-and hard links prevent unfinished files from appearing under their final
-names. The destination filesystem needs hard link support. Conflicts use
-`name (2).ext`, `name (3).ext` and so on. Source files stay on the Mac.
+A private staging directory and hard links keep incomplete files out of
+the destination listing. The destination filesystem needs hard link support. Conflicts use
+`name (2).ext`, `name (3).ext` and so on. Source files stay on the client.
+
+### Paste a screenshot in Codex
+
+Copy a screenshot on the client, focus the SSH Codex composer and press
+**Ctrl+V**. The patched Linux CLI reads the client clipboard on demand
+through the same reverse SSH tunnel. No server display or X11 forwarding
+is needed. The client sends PNG bytes directly without creating a file.
+Use the terminal's normal paste shortcut for text.
+
+- Wayland uses `wl-paste` or Python 3 with PyGObject and GTK 3. On GNOME,
+  the GTK reader briefly requests focus to receive the selection.
+- An X11 desktop can use `xclip` or GTK 3 locally.
+- macOS uses the built-in `osascript` and AppKit.
+
+If image paste fails, verify that `ropen` works and that the client's SSH
+login can access its graphical session. The Linux helper checks the user
+systemd environment and the default Wayland socket. The CLI cancels a
+stalled paste after 20 seconds.
 
 ### Install or update
 
@@ -194,7 +215,8 @@ On hosts with a user systemd manager, the installer enables the daily
 `rdrop-cleanup.timer`. Missed checks run at the next login. Every Codex drop
 also runs the check. Run `rdrop --cleanup` to check now.
 
-Receiver changes apply to the next drop. Only rebuild Yazi or Codex when
-their own integration changes, using `bash yazi/install.sh` or
-`codex-update --no-upgrade` respectively. Restart any rebuilt app and open
-a new Zsh prompt after changing its paste widget.
+Receiver changes apply to the next drop. To update the integrations from
+this checkout, run `python3 codex/update.py --no-upgrade` and
+`bash yazi/install.sh`. Restart rebuilt apps and open a new Zsh prompt.
+To test the CLI with a private tmux session and simulated client, run
+`python3 codex/test_drop.py ~/.cache/codex-inline/active/current`.

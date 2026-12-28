@@ -161,18 +161,20 @@ impl App {
 // Keep large file transfers off the UI thread. The destination is the original
 // composer only; never redirect a late attachment into another conversation.
 impl App {
-    pub(crate) fn is_mac_drop(text: &str) -> bool {
-        (text.starts_with("/Users/")
-            || text.starts_with("/var/folders/")
-            || text.starts_with("/private/var/folders/")
-            || text.starts_with("/Volumes/"))
+    pub(crate) fn is_drop_candidate(text: &str) -> bool {
+        // rdrop validates the entire batch. Avoid spawning it for slash commands.
+        let path = text.strip_prefix(['\'', '"']).unwrap_or(text);
+        (path.starts_with("file:///")
+            || path.strip_prefix('/').is_some_and(|rest| {
+                rest.split_once('/').is_some_and(|(root, _)| !root.is_empty() && !root.contains(' '))
+            }))
             && text.len() <= 65536
             && !text.chars().any(char::is_control)
             && std::env::var_os("SSH_CONNECTION").is_some()
     }
 
     pub(super) fn paste_or_drop(&mut self, tui: &mut tui::Tui, text: String) {
-        if !Self::is_mac_drop(&text) || self.chat_widget.clipboard_paste_target(None).is_none() {
+        if !Self::is_drop_candidate(&text) || self.chat_widget.clipboard_paste_target(None).is_none() {
             self.chat_widget.handle_paste(text);
             return;
         }
@@ -220,8 +222,10 @@ impl App {
                 self.chat_widget.handle_paste(text)
             }
             _ => {
+                // A pasted Unix path may have been ordinary text all along.
+                self.chat_widget.handle_paste(text);
                 self.chat_widget
-                    .add_error_message("Could not receive the dropped file from Mac.".into());
+                    .add_error_message("Could not receive files over SSH. Check the client path and ropen connection.".into());
             }
         }
     }
