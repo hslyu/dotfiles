@@ -13,3 +13,4 @@ sha2 = { workspace = true }
 dirs = { workspace = true }
 url = { workspace = true }
 tempfile = { workspace = true }
+regex-lite = { workspace = true }

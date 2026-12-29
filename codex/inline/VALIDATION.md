@@ -1,6 +1,28 @@
 # Codex 0.180.0 local verification — 2026-12-29
 
-## Current release
+## Rust migration
+
+The Rust updater applied patch `b9ab8b225b0d5041` to upstream tag
+`rust-v0.180.0`. A fresh application reproduced the source used for the
+optimized build, excluding the Cargo-generated lockfile. In an isolated home,
+npm `latest` installed 0.180.0. The updater reused that release, refreshed
+the launcher, rejected a mismatched fingerprint and restored the npm package
+on a simulated activation failure. Mock repair responses exercised patch
+and compiler retries and rejection of an out-of-scope path.
+
+All 24 formula images matched the original dimensions. The cache keys for
+display and selection were unchanged. Eighteen images matched pixel for
+pixel. The six resized images differed by at most 0.166 out of 255 in mean
+absolute error per channel. The median of six cold renders was 111 ms in
+Rust and 157 ms with the previous helper on this host.
+
+Private tmux sessions verified focus changes, restoration without a fresh
+upload, file drops, clipboard paste, side chat model shortcuts and account
+switching. The provider and SSH transport were local fixtures. History checks
+used temporary SQLite databases with duplicate and divergent rollouts,
+writer locks, archived threads, binary fields, related rows, titles and goals.
+
+## Previous release
 
 The npm `latest` tag resolved to 0.180.0. Patch `15fc63983a9fb69f` built
 against the corresponding upstream Rust tag. A temporary home exercised

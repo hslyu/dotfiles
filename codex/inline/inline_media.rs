@@ -5,9 +5,7 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 #[path = "inline_kitty.rs"]
 mod kitty;
@@ -17,7 +15,7 @@ mod paint;
 mod terminal;
 
 pub(crate) use paint::{cleanup, dirty_exposed, prepare_paint, rows_changed};
-use terminal::helper;
+use terminal::enabled;
 pub(crate) use terminal::{
     Geometry, defer_focus_frame, geometry, observe_probe, pdf_geometry, probe_query, set_active,
     set_focused,
@@ -61,6 +59,10 @@ impl Placement {
                 [image.cell_width as u16, image.cell_height as u16],
             );
         }
+        Self::draft_png(area, &pixels)
+    }
+
+    fn draft_png(area: Rect, pixels: &image::RgbImage) -> Option<Self> {
         let mut png = std::io::Cursor::new(Vec::new());
         pixels.write_to(&mut png, image::ImageFormat::Png).ok()?;
         Some(Self::draft_packet(
@@ -205,47 +207,13 @@ enum Input {
 type LayoutCache = BudgetCache<(Input, u16, CellSize), OnceLock<Option<String>>>;
 static LAYOUTS: OnceLock<Mutex<LayoutCache>> = OnceLock::new();
 
-#[derive(serde::Deserialize)]
-struct MathRender {
-    #[serde(flatten)]
-    media: Media,
-    selected_key: Option<String>,
-}
-
-fn cached_math(source: &str, cols: u16, cell: CellSize) -> Option<MathRender> {
-    use inline_raster::cache_key;
-    let cache = inline_raster::cache_directory();
-    let theme = std::env::var("CODEX_INLINE_MATH_THEME").unwrap_or_default();
-    let theme = theme.trim().to_lowercase();
-    // The unrestricted layout also fits any pane wide enough for its raster.
-    [240, cols].into_iter().find_map(|width| {
-        let key = cache_key(inline_raster::math_token(&theme, width, cell, source));
-        let dir = cache.join(&key);
-        let hit: MathRender =
-            serde_json::from_slice(&std::fs::read(dir.join("media.json")).ok()?).ok()?;
-        let selected = hit.selected_key.as_ref()?;
-        if !hit.media.valid_for(&key)
-            || hit.media.cell != cell
-            || hit.media.cols > cols
-            || *selected != cache_key(format!("selected:{key}"))
-        {
-            return None;
-        }
-        let selection = cache.join(selected);
-        (dir.join("image.png").is_file()
-            && selection.join("image.png").is_file()
-            && selection.join("media.json").is_file())
-        .then_some(hit)
-    })
-}
-
 pub(crate) fn render(
     kind: &str,
     source: &str,
     width: Option<usize>,
     cwd: Option<&Path>,
 ) -> Option<String> {
-    let helper = helper()?;
+    enabled().then_some(())?;
     let cols = width?.saturating_sub(4).min(240);
     if cols < 28 {
         return None;
@@ -271,12 +239,8 @@ pub(crate) fn render(
         if let Input::Image(image, direct) = &key.0 {
             return Some(media_markers(&image.prepare(cols, cell, *direct)?));
         }
-        let MathRender { media, selected_key } = cached_math(source, cols, cell).or_else(|| {
-            let request =
-                serde_json::json!({"kind": kind, "source": source, "cols": cols, "cell": cell});
-            let bytes = run_renderer(helper, "prepare", &request.to_string())?;
-            serde_json::from_slice(&bytes).ok()
-        })?;
+        let inline_raster::math::Formula { media, selected_key } =
+            inline_raster::math::display(source, cols, cell)?;
         MATH_SOURCE
             .get_or_init(Default::default)
             .lock()
@@ -406,45 +370,20 @@ impl FormulaPreview {
     }
 }
 
-fn run_renderer(helper: &std::ffi::OsStr, mode: &str, request: &str) -> Option<Vec<u8>> {
-    let mut child = Command::new("python3")
-        .arg(helper)
-        .arg(mode)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let sent = child.stdin.take()?.write_all(request.as_bytes());
-    let output = child.wait_with_output().ok()?;
-    sent.ok()?;
-    output.status.success().then_some(output.stdout)
-}
-
 fn draft_math(
     source: &str,
     cols: u16,
     cell: CellSize,
     protocol: crate::pets::ImageProtocol,
 ) -> Option<Placement> {
-    let request = serde_json::json!({"source":source, "cols":cols, "cell":cell});
-    let png = run_renderer(helper()?, "draft", &request.to_string())?;
-    // Kitty accepts the helper's PNG directly. Only SIXEL needs decoded pixels.
-    let reader =
-        image::ImageReader::with_format(std::io::Cursor::new(&png), image::ImageFormat::Png);
-    let (w, h) = reader.into_dimensions().ok()?;
+    enabled().then_some(())?;
+    let pixels = inline_raster::math::draft(source, cols, cell)?;
     let [cw, ch] = cell.map(u32::from);
-    if w == 0 || h == 0 || w > cw * u32::from(cols) || h > ch * 6 || w % cw != 0 || h % ch != 0 {
-        return None;
-    }
-    let area = Rect::new(0, 0, (w / cw) as u16, (h / ch) as u16);
+    let area = Rect::new(0, 0, (pixels.width() / cw) as u16, (pixels.height() / ch) as u16);
     if protocol == crate::pets::ImageProtocol::Sixel {
-        let rgb =
-            image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok()?.into_rgb8();
-        Placement::draft_sixel(area, &rgb, cell)
-    } else {
-        Some(Placement::draft_packet(area, Source::Pixels([0, 0, w, h]), png))
+        return Placement::draft_sixel(area, &pixels, cell);
     }
+    Placement::draft_png(area, &pixels)
 }
 
 fn selection_cell(cell: &Cell, style: ratatui::style::Style) -> bool {
@@ -456,7 +395,7 @@ fn selection_cell(cell: &Cell, style: ratatui::style::Style) -> bool {
 }
 
 pub(crate) fn prepare(buffer: &mut Buffer) -> Vec<Placement> {
-    if buffer.area.is_empty() || LAYOUTS.get().is_none() || helper().is_none() {
+    if buffer.area.is_empty() || LAYOUTS.get().is_none() || !enabled() {
         return Vec::new();
     }
     scan_with_style(buffer, crate::style::selection_style())

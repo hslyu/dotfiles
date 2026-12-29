@@ -5,7 +5,7 @@ description: Use the signed-in Overleaf browser on this server when the user wan
 
 # Overleaf on this server
 
-When Overleaf is requested, run `python3 ~/.codex/skills/overleaf/scripts/session.py` once to reuse the dedicated signed-in Chrome profile. The helper starts the private desktop if needed and opens the live project dashboard. It prints the X11 display and authority file path for subsequent GUI actions. The user does not need an SSH tunnel for assistant access.
+When Overleaf is requested, run `~/.codex/skills/overleaf/scripts/session` once to reuse the dedicated signed-in Chrome profile. The helper starts the private desktop if needed and opens the live project dashboard. It prints the X11 display and authority file path for subsequent GUI actions. The user does not need an SSH tunnel for assistant access.
 
 Use the displayed environment for normal browser interaction. Read the dashboard, search or page through results as needed. To open a known project in this session, use `google-chrome --user-data-dir="$HOME/.local/share/overleaf-browser" "https://www.overleaf.com/project/PROJECT_ID"` with the validated 24-hex project ID. Use private temporary files for screen captures. Close only the temporary lookup windows opened by this task when done. Keep the existing browser session open. Do not enter text in the editor when the task is to read or compare. Keep output scoped to the requested projects.
 

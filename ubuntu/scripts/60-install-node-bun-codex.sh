@@ -42,7 +42,7 @@ ensure_codex() {
 	fi
 
 	log "Installing/updating Codex CLI..."
-	python3 "${repo_dir}/../codex/update.py" --prefix "$install_dir"
+	"${repo_dir}/../codex/update" --prefix "$install_dir"
 
 }
 

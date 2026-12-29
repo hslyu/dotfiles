@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Bootstrap the native updater from this checkout.
+set -euo pipefail
+export PATH="$PATH:$HOME/.cargo/bin"
+root=$(dirname "$(realpath "$0")")
+target="${XDG_CACHE_HOME:-$HOME/.cache}/codex-inline/launcher-target"
+(cd "$root" && cargo build --release --locked --quiet --bins --target-dir "$target")
+exec "$target/release/codex-update" "$@"

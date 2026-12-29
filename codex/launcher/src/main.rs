@@ -1,5 +1,6 @@
 mod accounts;
 mod args;
+mod history;
 mod runtime;
 mod server;
 mod startup;
@@ -8,7 +9,7 @@ use anyhow::{Result, ensure};
 use args::Mode;
 use serde_json::Value;
 use std::{
-    env, fs,
+    env,
     io::{self, IsTerminal},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -34,7 +35,7 @@ fn env_path(key: &str) -> Option<PathBuf> {
 }
 
 fn read_json(path: &Path) -> Value {
-    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    codex_local::json(path).unwrap_or_default()
 }
 
 fn set_home(cmd: &mut Command, home: &Path) {

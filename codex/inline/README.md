@@ -3,11 +3,11 @@
 Update Codex and apply the patch:
 
 ```sh
-python3 ~/dotfiles/codex/update.py
+~/dotfiles/codex/update
 # Subsequent updates:
 codex-update
 # Apply changes from the working tree without upgrading the npm package
-python3 ~/dotfiles/codex/update.py --no-upgrade
+~/dotfiles/codex/update --no-upgrade
 # Rebuild just the launcher and refresh its support files:
 codex-update --launchers-only
 ```
@@ -18,11 +18,9 @@ different source edits. Use `--version VERSION` to request a specific release.
 The updater verifies the patched CLI and runtime in a temporary prefix before
 moving the staged npm package into place. If activation fails, the updater restores
 the previous package. An already verified matching release can be reused.
-The [Rust launcher](../launcher) selects the account and checks the local
-runtime. With a matching installed runtime, startup
-and account queries run directly in Rust. The original npm entry point remains
-available as a fallback. Python handles installation, legacy cache lookup,
-explicit history imports and display math.
+The [launcher](../launcher) selects accounts and imports history directly
+from SQLite. The [updater](../updater) applies the Rust source patches.
+The original npm entry point remains available as a fallback.
 New sessions take their model, reasoning effort and service tier from the
 shared config, with fallbacks in `../defaults.toml`. The packaged Astra model
 selects the latest compatible Astra in the chosen login's catalog. A different
@@ -36,21 +34,21 @@ keeps the installed launcher and its helpers. It activates a new build only afte
 placing the patched CLI and the matching npm runtime, including
 `codex-code-mode-host`, in the same versioned package. The native CLI remains
 available as `codex-native`.
-Python 3, Git, Rust 1.88+ and Cargo (`rustup`), Node.js 20+, npm and native build tools
+Git, Rust 1.88+ and Cargo (`rustup`), Node.js 20+, npm and native build tools
 (a C/C++ compiler, CMake and pkg-config) are required for a fresh build.
 The updater installs the Rust toolchain required by the Codex source when needed.
-Display math requires Pillow, `pdflatex` with `IEEEtran`, `amsmath`, `amssymb`,
+Display math requires `pdflatex` with `IEEEtran`, `amsmath`, `amssymb`,
 `xcolor` (or basic `color`) and `preview`, plus `pdftoppm`. On Ubuntu install
 the optional dependencies with
 
 ```sh
-sudo apt-get install python3-pil texlive-latex-extra texlive-publishers poppler-utils
+sudo apt-get install texlive-latex-extra texlive-publishers poppler-utils
 ```
 
 Missing math dependencies leave the upstream text-math fallback available.
 Restart Codex after an update.
 
-The updater builds the launcher separately with its checked-in Cargo lockfile.
+The launcher and updater share `../Cargo.toml` and a checked-in lockfile.
 `--launchers-only` needs Cargo and keeps the active Codex build.
 
 ## Accounts and saved chats
@@ -283,12 +281,9 @@ receives a diagnostic excerpt and can read relevant build sources. Set
 `CODEX_INLINE_AUTO_REPAIR=0` on the update command to skip this step.
 
 The updater accepts up to 16 exact replacements in existing production Rust
-files in the temporary checkout. For patch failures it also accepts changes
-to Rust fragments in the temporary `patch.py` and the feature modules listed
-in `manifest.PATCH_SCRIPTS`. It compares each edited script’s Python syntax
-tree to restrict edits to Rust fragments in `patch.change()`, `patch.before()`,
-`patch.after()` and marker strings in `locate()`. The paths and expected match
-counts stay fixed. It retries the failed step once and requires a
+files in the temporary checkout. A patch failure can also be repaired by
+replacing just the failed Rust marker. File paths and expected match counts
+stay fixed. The updater retries the failed step once and requires a
 successful release build and a matching CLI version. The model's changes
 run in the installed CLI.
 The release keeps its diagnosis and changes in `repair.json` next to
@@ -372,10 +367,10 @@ still prepares cropped viewports in a background worker. Temporary files
 are removed after the tab closes and its worker finishes. Rendering has a
 30-second timeout and a 32 MB input limit.
 
-There is one updater, `../update.py`. The launcher and links to `update.py`
-and `render.py` live in `~/.local/share/codex-inline`. Compiled binaries and
-build caches stay in `~/.cache/codex-inline`.
-Keep this checkout available after installation.
+`../update` builds the Rust launcher and updater with Cargo. The installed
+executables live in `~/.local/share/codex-inline`. Versioned releases and
+build caches stay in `~/.cache/codex-inline`. Keep the checkout available
+for future updates.
 
 To deploy the patch to an SSH host, push the desired commit to `origin/main`
 and run `bash ~/dotfiles/codex/deploy-inline.sh SSH_HOST`. The script builds
@@ -388,20 +383,15 @@ Pass `--launchers-only` before the host name to keep its active patched build.
 - `../launcher/src/main.rs` coordinates account and command selection.
   `args.rs` parses launcher options, `runtime.rs` resolves the executable and
   `startup.rs` handles selection while the composer is already visible.
-- `patch.py` applies the features in dependency order. Each module in `patches/`
-  sees earlier edits through `patch.current(name)`. Use `before` or `after` to
-  insert code around a unique marker and `change` to replace a fragment.
-  The patcher checks the exact match count (one by default) for each edit
-  before writing any files.
-- `manifest.py` lists the inputs shared by the build cache and temporary checkout.
-  Register new patch modules in `PATCH_SCRIPTS` and import them in
-  `patches/__init__.py`. Add Rust files that map directly to `tui/src` to
-  `TUI_MODULES` with their destination paths.
-- `patches/documents.py` inserts new events before the existing document
+- `../updater/patches/mod.rs` defines the patch order, embedded assets and
+  build fingerprint. Each feature sees earlier edits in memory. Use `before`,
+  `after` or `change` for a unique marker. The patcher checks every expected
+  match count before writing to the temporary checkout.
+- `../updater/patches/documents.rs` adds events ahead of the existing document
   handler and offline filter. Upstream bindings and guards stay intact.
 - `model_steps.rs` keeps the picker and keyboard shortcuts in the same order.
   Changing the reasoning level within a model reads the current catalog in place.
-- `history.py` streams related table rows and checks destination threads by ID.
+- `../launcher/src/history.rs` streams related table rows and checks destination threads by ID.
   Rollouts are staged before the write lock and checked again before publication.
 - `frame_output.rs` buffers complete loading/reflow frames, including cursor
   and color changes. Intermediate Crossterm flushes do not expose partial text
@@ -422,9 +412,9 @@ Pass `--launchers-only` before the host name to keep its active patched build.
   graphics support once and uploads the visible images to that client.
   Scrolling moves existing formula placements without clearing them first.
   Other clients use native SIXEL. All tmux queries have null stdin and timeouts.
-- `render.py` prepares missing formulas. The Rust renderer uses the same
-  cache keys and checks both regular and selected images before reusing them.
-  On a cache hit, resizing a pane or resuming a chat can skip Python and TeX.
+- `math.rs` prepares missing display formulas and drafts from `formula.tex`.
+  It reuses existing cache keys and checks both regular and selected images.
+  Cache hits skip TeX and Poppler.
 - `sidebar_pdf.rs` renders PDF pages with Poppler and uses the existing inline
   image painter for WezTerm over SSH/tmux.
 

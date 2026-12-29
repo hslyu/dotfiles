@@ -110,7 +110,7 @@ ensure_codex() {
 	fi
 
 	log "Installing/updating Codex CLI..."
-	python3 "${SCRIPT_DIR}/../codex/update.py" --prefix "${INSTALL_DIR}"
+	"${SCRIPT_DIR}/../codex/update" --prefix "${INSTALL_DIR}"
 
 }
 

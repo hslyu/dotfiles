@@ -7,6 +7,28 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod math;
+
+/// Isolate TeX and Poppler from the PTY and always reap a timed-out child.
+pub fn run_tool(
+    mut cmd: std::process::Command,
+    seconds: u64,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Err(std::io::ErrorKind::TimedOut.into())
+}
+
 pub type CellSize = [u16; 2];
 const MAX_PIXELS: u64 = 16_000_000;
 const COLORS: usize = 64;

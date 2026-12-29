@@ -16,8 +16,10 @@ the server, and reopening replaces local changes. Existing Downloads are kept.
 
 ### Connect normally, transfer without managing ports
 
-Install `bin/ropen` and `bin/rscp` together on the server, and optionally
-`bin/ropen` on the client (Python 3 required).
+Use `symlink.sh` to link both commands to this checkout on the server.
+They share a Rust binary built from `bin/ssh` on first use and after source changes.
+Building it requires Rust 1.88+ and Cargo. For `ropen ssh` on a client, keep the
+same checkout or copy the compiled binary as `ropen`.
 On the client, add the following to `~/.ssh/config`, retaining each host's
 existing HostName, User, Port and other forwards:
 
@@ -67,7 +69,7 @@ the file is sent through that port. `ropen` cancels the port when finished,
 including on transfer failure. Concurrent transfers on one transport serialize
 their allocation and cleanup. No fixed port or `clear` step is required.
 
-The server currently requires Linux, Python 3 and permission to run `sudo -n ss`
+The server currently requires Linux and permission to run `sudo -n ss`
 to identify SSH-owned sockets. The SSH/tmux session's connected client is chosen
 first. Detached Codex/VS Code processes can use a sole connected client. When
 several clients are available and the current one cannot be identified, choose
@@ -196,9 +198,9 @@ Screenshots still work directly. The patched Linux CLI reads the client
 clipboard on demand over reverse SSH. No server display or X11 forwarding
 is needed. Use the terminal's normal paste shortcut for text.
 
-- Wayland uses `wl-paste` or Python 3 with PyGObject and GTK 3. On GNOME,
+- Wayland uses `wl-paste` or GJS with GTK 3. On GNOME,
   the GTK reader briefly requests focus to receive the selection.
-- An X11 desktop can use `xclip` or GTK 3 locally.
+- An X11 desktop can use `xclip` or GJS with GTK 3 locally.
 - macOS uses the built-in `osascript` and AppKit.
 
 If image paste fails, verify that `ropen` works and that the client's SSH
@@ -221,5 +223,5 @@ On hosts with a user systemd manager, the installer enables the daily
 also runs the check. Run `rdrop --cleanup` to check now.
 
 Receiver changes apply to the next drop. To update the integrations from
-this checkout, run `python3 codex/update.py --no-upgrade` and
+this checkout, run `codex/update --no-upgrade` and
 `bash yazi/install.sh`. Restart rebuilt apps and open a new Zsh prompt.

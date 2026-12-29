@@ -34,7 +34,7 @@ fn valid(name: &str) -> bool {
         })
 }
 
-fn mkdir(path: &Path) -> Result<()> {
+pub(super) fn mkdir(path: &Path) -> Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     Ok(())
 }
@@ -383,17 +383,7 @@ impl Launcher {
                 }
             }
             ["add"] => return self.add().await,
-            ["import"] => {
-                use std::os::unix::process::CommandExt;
-                let mut cmd = std::process::Command::new("python3");
-                cmd.arg(self.dir.join("history.py")).arg(&self.root);
-                for (_, dir) in self.homes()? {
-                    if dir != self.root {
-                        cmd.arg(dir);
-                    }
-                }
-                return Err(cmd.exec().into());
-            }
+            ["import"] => return crate::history::run(&self.root, self.homes()?),
             ["--help" | "-h"] => println!("{USAGE}"),
             _ => bail!(USAGE),
         }

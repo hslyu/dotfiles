@@ -84,28 +84,11 @@ pub(crate) fn supports_path(path: &str) -> bool {
 }
 
 // Bound external render time and isolate stdin from the interactive terminal.
-fn run(mut command: Command) -> Result<()> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+fn run(command: Command) -> Result<()> {
+    let status = crate::inline_raster::run_tool(command, 30)
         .wrap_err("PDF preview requires pdfinfo and pdftoppm (poppler-utils)")?;
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            ensure!(
-                status.success(),
-                "Could not render PDF (invalid, encrypted, or unsupported document)"
-            );
-            return Ok(());
-        }
-        if started.elapsed() > Duration::from_secs(30) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(eyre!("PDF rendering timed out"));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    ensure!(status.success(), "Could not render PDF (invalid, encrypted, or unsupported document)");
+    Ok(())
 }
 
 fn render_page(directory: &Path, page: usize) -> Result<PathBuf> {

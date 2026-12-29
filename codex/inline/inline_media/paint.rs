@@ -1,5 +1,5 @@
 //! Prepare image packets before emitting a single ordered text and graphics frame.
-use super::{BudgetCache, Geometry, Placement, PlacementKind, Source, helper, kitty};
+use super::{BudgetCache, Geometry, Placement, PlacementKind, Source, enabled, kitty};
 use crate::inline_raster::{self, CellSize, Raster};
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
@@ -98,7 +98,7 @@ pub(crate) fn prepare_paint(
     redraw: bool,
 ) -> PreparedPaint {
     // Keep the original vector and remove only placements that failed to paint.
-    let Some(geometry) = geometry.filter(|g| !g.awaiting_identity && helper().is_some()) else {
+    let Some(geometry) = geometry.filter(|g| !g.awaiting_identity && enabled()) else {
         if redraw {
             placements.clear();
         }

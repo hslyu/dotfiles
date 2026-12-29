@@ -3,27 +3,17 @@ use crate::{Launcher, env_path, read_json, set_home};
 use anyhow::{Context, Result, bail};
 use std::{
     env,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
 use tokio::{process, time::timeout};
 
-fn executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
 // Resolve symlinks before exec so the CLI sees the correct package and code-mode host.
 fn runtime(link: &Path, version: &str, history: bool) -> Option<PathBuf> {
     let bin = link.canonicalize().ok()?;
-    let root = bin.parent()?.parent()?;
-    if !executable(&bin)
-        || (history && !root.join("shared-history").is_file())
-        || read_json(&root.join("codex-package.json"))["version"] != version
-        || !["bin", "codex-resources"]
-            .iter()
-            .any(|d| executable(&root.join(d).join("codex-code-mode-host")))
+    if !codex_local::ready(&bin, version)
+        || (history && !bin.ancestors().nth(2)?.join("shared-history").is_file())
     {
         return None;
     }
@@ -34,10 +24,7 @@ impl Launcher {
     pub(crate) fn new() -> Result<Self> {
         let home = env::home_dir().context("Cannot find home directory")?;
         let root = home.join(".codex");
-        let cache = env_path("XDG_CACHE_HOME")
-            .filter(|dir| dir.is_absolute())
-            .unwrap_or_else(|| home.join(".cache"))
-            .join("codex-inline");
+        let cache = codex_local::cache_dir(&home);
         let dir = env::current_exe()?
             .canonicalize()?
             .parent()
@@ -101,12 +88,8 @@ impl Launcher {
             return Some(bin);
         }
         // Old installations may have a complete release but no active link yet.
-        let mut lookup = Command::new("python3");
-        lookup
-            .arg(self.dir.join("update.py"))
-            .arg("--native")
-            .arg(&self.native)
-            .arg("--cached-only");
+        let mut lookup = Command::new(self.dir.join("updater"));
+        lookup.arg("--native").arg(&self.native).arg("--cached-only");
         if history {
             lookup.arg("--shared-history");
         }
@@ -130,7 +113,7 @@ impl Launcher {
             );
             return Ok(self.native());
         };
-        let mut cmd = Command::new(bin);
+        let mut cmd = Command::new(&bin);
         cmd.env("CODEX_MANAGED_BY_NPM", "1")
             .env_remove("CODEX_INLINE_SELECT")
             .env_remove("CODEX_INLINE_LAUNCHER");
@@ -138,8 +121,13 @@ impl Launcher {
             cmd.env("CODEX_INLINE_LAUNCHER", self.dir.join("launcher"));
         }
         if media {
-            cmd.env("CODEX_INLINE_MEDIA", "1")
-                .env("CODEX_INLINE_RENDERER", self.dir.join("render.py"));
+            cmd.env("CODEX_INLINE_MEDIA", "1").env_remove("CODEX_INLINE_RENDERER");
+            // A launcher-only update can leave a legacy CLI running.
+            if !bin.ancestors().nth(2).is_some_and(|root| root.join("rust-media").is_file())
+                && self.dir.join("render.py").is_file()
+            {
+                cmd.env("CODEX_INLINE_RENDERER", self.dir.join("render.py"));
+            }
             if env_path("TMUX").is_some() {
                 if let Some((w, h)) = tmux_cell().await {
                     cmd.env("CODEX_INLINE_CELL_WIDTH", w).env("CODEX_INLINE_CELL_HEIGHT", h);

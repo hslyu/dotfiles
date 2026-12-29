@@ -3,7 +3,6 @@ use super::kitty;
 use crate::inline_raster::{self, CellSize};
 use itertools::Itertools;
 use std::env;
-use std::ffi::{OsStr, OsString};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
@@ -34,7 +33,7 @@ pub(crate) fn defer_focus_frame() -> bool {
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn set_active(active: bool) {
     ACTIVE.store(active, Ordering::Relaxed);
-    if helper().is_none() || !geometry().cached() {
+    if !enabled() || !geometry().cached() {
         return;
     }
     let Ok(pane) = env::var("TMUX_PANE") else {
@@ -52,21 +51,14 @@ pub(crate) fn set_active(active: bool) {
     }
 }
 
-// The launcher sets the renderer once before exec. Only ownership changes
-// while the TUI is running.
-pub(super) fn helper() -> Option<&'static OsStr> {
-    static RENDERER: LazyLock<Option<OsString>> = LazyLock::new(|| {
-        env::var_os("CODEX_INLINE_RENDERER")
-            .filter(|_| env::var("CODEX_INLINE_MEDIA").as_deref() == Ok("1"))
-    });
-    if !ACTIVE.load(Ordering::Relaxed) {
-        return None;
-    }
-    RENDERER.as_deref()
+pub(super) fn enabled() -> bool {
+    static MEDIA: LazyLock<bool> =
+        LazyLock::new(|| env::var("CODEX_INLINE_MEDIA").as_deref() == Ok("1"));
+    ACTIVE.load(Ordering::Relaxed) && *MEDIA
 }
 
 pub(crate) fn pdf_geometry() -> Option<(CellSize, bool)> {
-    helper()?;
+    enabled().then_some(())?;
     let geometry = geometry();
     Some((geometry.cell?, geometry.cached()))
 }

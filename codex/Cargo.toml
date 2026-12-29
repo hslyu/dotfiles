@@ -5,7 +5,27 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 
+[lib]
+name = "codex_local"
+path = "shared.rs"
+
+[[bin]]
+name = "codex-launcher"
+path = "launcher/src/main.rs"
+
+[[bin]]
+name = "codex-update"
+path = "updater/main.rs"
+
 [dependencies]
+clap = { version = "4", features = ["derive"] }
+indexmap = "2"
+regex-lite = "0.1"
+rusqlite = { version = "0.39", features = ["bundled"] }
+sha2 = "0.10"
+uuid = "1"
+walkdir = "2"
+wait-timeout = "0.2"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

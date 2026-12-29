@@ -100,7 +100,7 @@ See [oh-my-zsh/README.md](oh-my-zsh/README.md) for details.
 Install/update Codex and its local image/math patch with one command:
 
 ```bash
-python3 ~/dotfiles/codex/update.py
+~/dotfiles/codex/update
 # After the first install:
 codex-update
 ```
@@ -111,8 +111,8 @@ patched executable, and restores the Codex launcher. For the standard user-local
 npm installation, `npm install -g @openai/codex` and `npm update -g @openai/codex`
 also restore the patch automatically. See [how the npm hook works](codex/inline/README.md#npm-updates).
 `oh-my-zsh/apps-local-install.sh`, the Ubuntu installer, and `dotupdate` use
-this same updater. Building requires Python 3, Git, Rust 1.88+ and Cargo (`rustup`),
-Node.js 20+, npm, and native build tools. Display math additionally uses Pillow,
+this same updater. Building requires Git, Rust 1.88+ and Cargo (`rustup`),
+Node.js 20+, npm, and native build tools. Display math additionally uses
 `pdflatex` (with `IEEEtran`, `amsmath`, `amssymb`, `xcolor` or `color`, and `preview`), and `pdftoppm`.
 
 `symlink.sh` links the account configs and installs the Rust launcher when
@@ -192,7 +192,7 @@ dotupdate <tag>		# Specify the tag/commit you want to use
 
 `./symlink.sh` links the Codex skill and the `overleaf-view` launcher.
 To install only those two links, run `./symlink.sh --overleaf-only`.
-The server needs Google Chrome, Python 3, tmux, Openbox, Xtigervnc, xauth,
+The server needs Google Chrome, Rust, tmux, Openbox, Xtigervnc, xauth,
 xwininfo and util-linux. On Ubuntu the X packages are `openbox`,
 `tigervnc-standalone-server`, `xauth` and `x11-utils`. The login viewer also
 needs Node.js and npm. It installs its pinned dependencies on first use.

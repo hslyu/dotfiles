@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src="$(realpath "$0").rs"
+bin="${XDG_CACHE_HOME:-$HOME/.cache}/overleaf-view/session"
+if [[ ! -x $bin || $src -nt $bin ]]; then
+    mkdir -p "$(dirname "$bin")"
+    PATH="$PATH:$HOME/.cargo/bin" rustc -O --edition=2021 "$src" -o "$bin"
+fi
+exec "$bin"

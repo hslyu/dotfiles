@@ -39,9 +39,8 @@ if [[ -n "$(git -C "$release_dir" status --porcelain -- codex)" ]]; then
   printf '[codex-inline] Local changes in release directory %s\n' "$release_dir" >&2
   exit 1
 fi
-export PYTHONDONTWRITEBYTECODE=1
-python3 "$release_dir/codex/update.py" "$update_mode"
-[[ "$HOME/.local/bin/codex-update" -ef "$release_dir/codex/update.py" ]]
+"$release_dir/codex/update" "$update_mode"
+[[ "$HOME/.local/bin/codex-update" -ef "$release_dir/codex/update" ]]
 [[ "$HOME/.local/bin/codex" -ef "$HOME/.local/share/codex-inline/launcher" ]]
 if [[ "$update_mode" == --no-upgrade ]]; then
   binary=$("$HOME/.local/bin/codex-update" --native "$HOME/.local/bin/codex-native" --cached-only --shared-history)

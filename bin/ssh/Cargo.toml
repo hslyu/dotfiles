@@ -1,0 +1,18 @@
+[package]
+name = "ropen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+regex-lite = "0.1"
+rustix = { version = "1", features = ["fs", "process", "system"] }
+sha2 = "0.10"
+shell-words = "1"
+signal-hook = "0.3"
+
+[profile.release]
+strip = true
