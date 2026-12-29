@@ -184,6 +184,18 @@ fn take_path(input: &str) -> Option<(String, &str)> {
     Some((name, rest))
 }
 
+// A file-manager URI identifies a client file even when the server has
+// the same pathname. Decode once and never split a clipboard item into words.
+fn clipboard_file(uri: &str) -> Option<PathBuf> {
+    if uri.len() > 65536 || !uri.starts_with("file:///") || uri.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let name = file_uri(uri)?;
+    let rel = name.strip_prefix('/')?;
+    let user = env::var("ROPEN_USER").or_else(|_| env::var("USER")).ok()?;
+    (!name.chars().any(char::is_control) && allowed(rel, &user)).then(|| PathBuf::from(rel))
+}
+
 fn paths(mut text: &str) -> Option<Vec<PathBuf>> {
     if text.is_empty() || text.len() > 65536 {
         return None;
@@ -292,12 +304,15 @@ fn main() {
         }
         return;
     }
-    let (codex, text) = match args.as_slice() {
-        [text] => (false, text),
-        [mode, text] if mode == "--codex" => (true, text),
+    let (codex, files) = match args.as_slice() {
+        [text] => (false, paths(text)),
+        [mode, text] if mode == "--codex" => (true, paths(text)),
+        [mode, uri] if mode == "--clipboard-file" => {
+            (true, clipboard_file(uri).map(|file| vec![file]))
+        }
         _ => process::exit(2),
     };
-    let Some(files) = paths(text) else {
+    let Some(files) = files else {
         process::exit(2);
     };
     if let Err(error) = receive(&files, codex) {

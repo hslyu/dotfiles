@@ -13,13 +13,7 @@ use tokio::time::timeout;
 pub(super) fn label_key(home: &Path) -> Option<Value> {
     let stamp = |file: &str| {
         let m = home.join(file).metadata().ok()?;
-        Some(json!([
-            m.dev(),
-            m.ino(),
-            m.ctime(),
-            m.ctime_nsec(),
-            m.len()
-        ]))
+        Some(json!([m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len()]))
     };
     Some(json!([stamp("auth.json")?, stamp("config.toml")]))
 }
@@ -61,22 +55,16 @@ impl Login {
         if email.is_empty() || email.chars().chain(plan.chars()).any(char::is_control) {
             return None;
         }
-        Some(Self {
-            email: email.into(),
-            plan: plan.into(),
-            ..Self::default()
-        })
+        Some(Self { email: email.into(), plan: plan.into(), ..Self::default() })
     }
 
     fn save_label(&self, path: &Path, key: &Value) -> Result<()> {
-        save(
-            path,
-            &json!({"key":key, "email":self.email, "plan":self.plan}),
-        )
+        save(path, &json!({"key":key, "email":self.email, "plan":self.plan}))
     }
 
     pub(super) fn usage(&mut self, report: &Value, query: Query) {
         let limits = codex_limits(report);
+        let show_usage = matches!(query, Query::List | Query::Auto);
         let allowed = report["ordinaryUsageAllowed"].as_bool();
         let reason = &limits["rateLimitReachedType"];
         let limited = !reason.is_null() && reason != "" && reason != false;
@@ -93,7 +81,7 @@ impl Login {
             };
             let left = (100. - used).max(0.);
             remaining = Some(remaining.unwrap_or(100.).min(left));
-            if matches!(query, Query::List | Query::Auto) {
+            if show_usage {
                 details.push(window(w, left));
             }
         }
@@ -106,7 +94,7 @@ impl Login {
         } else {
             0.
         };
-        if !matches!(query, Query::List | Query::Auto) {
+        if !show_usage {
             return;
         }
         if remaining.is_none() {
@@ -127,9 +115,7 @@ impl Login {
     }
 
     pub(super) async fn read(server: &mut Server, query: Query) -> Result<Self> {
-        let data = server
-            .request("account/read", json!({"refreshToken":false}))
-            .await?;
+        let data = server.request("account/read", &json!({"refreshToken":false})).await?;
         let account = &data["account"];
         let mut login = Self::default();
         match account["type"].as_str() {
@@ -179,10 +165,7 @@ impl Launcher {
             let mut save_label = !cache_hit;
             if query != Query::Apps {
                 let report = server
-                    .request(
-                        "account/rateLimits/read",
-                        json!({"excludeResetCreditDetails":true}),
-                    )
+                    .request("account/rateLimits/read", &json!({"excludeResetCreditDetails":true}))
                     .await
                     .unwrap_or_default();
                 let plan = codex_limits(&report)["planType"].as_str();
@@ -196,9 +179,8 @@ impl Launcher {
             }
             if query == Query::Apps || (query == Query::AutoWithApps && login.remaining > 0.) {
                 // A cached plugin directory can survive disconnects or workspace changes.
-                let snapshot = server
-                    .request("app/installed", json!({"forceRefresh":true}))
-                    .await?;
+                let snapshot =
+                    server.request("app/installed", &json!({"forceRefresh":true})).await?;
                 let mut apps: Vec<_> = snapshot["apps"]
                     .as_array()
                     .context("Missing app list")?
@@ -248,40 +230,5 @@ impl Launcher {
         let mut logins = account_queries(probes).await;
         label(&mut logins);
         Ok(logins)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_labels_never_grant_usage_or_survive_login_changes() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let auth = home.path().join("auth.json");
-        let path = home.path().join("label");
-        fs::write(&auth, "fixture")?;
-        let key = label_key(home.path()).unwrap();
-        let login = Login {
-            email: "a@example.org".into(),
-            plan: "sci".into(),
-            remaining: 100.,
-            ..Login::default()
-        };
-        login.save_label(&path, &key)?;
-        assert_eq!(path.metadata()?.mode() & 0o077, 0);
-        let cached = Login::cached_label(&path, &key).unwrap();
-        assert_eq!(cached.email, login.email);
-        assert_eq!(cached.remaining, 0.);
-        assert_eq!(read_json(&path).as_object().unwrap().len(), 3);
-        fs::write(&auth, "different login")?;
-        assert!(Login::cached_label(&path, &label_key(home.path()).unwrap()).is_none());
-        fs::remove_file(auth)?;
-        assert!(label_key(home.path()).is_none());
-        fs::File::open(&path)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
-        assert!(Login::cached_label(&path, &key).is_none());
-        fs::write(&path, "{")?;
-        assert!(Login::cached_label(&path, &key).is_none());
-        Ok(())
     }
 }

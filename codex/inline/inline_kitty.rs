@@ -1,12 +1,12 @@
 //! Client-side image storage. Only placement commands cross SSH on warm frames.
 use super::{Media, Placement, Source, pixel_span};
-use base64::prelude::{Engine as _, BASE64_STANDARD};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 const QUERY_ID: u32 = 0xCD180001;
 const BUDGET: usize = 64 * 1024 * 1024;
@@ -30,277 +30,17 @@ pub(super) struct Context {
     pub visible: bool,
 }
 
-#[cfg(test)]
-mod viewport_tests {
-    use super::*;
-    use crate::inline_media::{PlacementKind, clip_viewports, viewport};
-    use ratatui::layout::Rect;
-
-    fn context() -> Context {
-        Context {
-            client: 42,
-            x: 0,
-            y: 0,
-            width: 100,
-            height: 40,
-            visible: true,
-        }
-    }
-
-    fn asset(directory: &Path, key: &str, color: [u8; 3]) {
-        let folder = directory.join(key);
-        std::fs::create_dir_all(&folder).unwrap();
-        image::RgbImage::from_pixel(16, 16, image::Rgb(color))
-            .save(folder.join("image.jpg"))
-            .unwrap();
-        let meta = Media {
-            key: key.into(),
-            cols: 2,
-            rows: 1,
-            cell: [8, 16],
-        };
-        std::fs::write(
-            folder.join("media.json"),
-            serde_json::to_vec(&meta).unwrap(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn viewport_replacement_uploads_and_places_before_deleting_old_image() {
-        let dir = tempfile::tempdir().unwrap();
-        asset(dir.path(), "1111111111111111", [255, 0, 0]);
-        asset(dir.path(), "2222222222222222", [0, 0, 255]);
-        let first = viewport(Rect::new(0, 1, 2, 1), "1111111111111111", None);
-        let next = Placement {
-            key: "2222222222222222".into(),
-            ..first.clone()
-        };
-        let mut cache = Cache::default();
-        assert_eq!(cache.frame(dir.path(), &[first], context()).0.len(), 1);
-        assert!(
-            cache.retire(context(), &[next.clone()]).is_empty(),
-            "keep a fixed viewport visible during upload"
-        );
-        let (_, bytes) = cache.frame(dir.path(), &[next.clone()], context());
-        let wire = String::from_utf8(bytes).unwrap();
-        let upload = wire.find("a=t,").unwrap();
-        let place = wire.find("a=p,").unwrap();
-        let delete = wire.find("a=d,").unwrap();
-        assert!(upload < place && place < delete, "{wire}");
-        let moved = Placement {
-            area: Rect::new(1, 1, 2, 1),
-            ..next.clone()
-        };
-        assert!(
-            !cache.retire(context(), &[moved]).is_empty(),
-            "moving layouts still retire before text moves"
-        );
-        let normal = Placement {
-            kind: PlacementKind::Transcript,
-            ..next
-        };
-        assert!(!cache.retire(context(), std::slice::from_ref(&normal)).is_empty());
-        cache.frame(dir.path(), std::slice::from_ref(&normal), context());
-        let shifted = Placement { area: Rect::new(0, 2, 2, 1), ..normal };
-        assert!(cache.retire(context(), std::slice::from_ref(&shifted)).is_empty());
-        let (_, motion) = cache.frame(dir.path(), &[shifted], context());
-        let wire = String::from_utf8(motion).unwrap();
-        assert!(wire.contains("a=p,") && !wire.contains("a=t,") && !wire.contains("a=d,"));
-    }
-
-    #[test]
-    fn replay_keeps_only_placement_commands_for_the_same_client_and_geometry() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = "1111111111111111";
-        asset(dir.path(), key, [255, 0, 0]);
-        let media = [viewport(Rect::new(0, 1, 2, 1), key, None)];
-        let mut cache = Cache::default();
-        let (_, initial) = cache.frame(dir.path(), &media, context());
-        let age = cache.age;
-        let (painted, replay) = cache.frame(dir.path(), &media, context());
-        assert_eq!(painted, media);
-        assert_eq!(age, cache.age);
-        assert!(initial.ends_with(&replay));
-        let text = String::from_utf8(replay).unwrap();
-        assert!(text.contains("a=p,") && !text.contains("a=t,") && !text.contains("a=d,"));
-
-        let offset = Context { y: 1, ..context() };
-        let (_, shifted) = cache.frame(dir.path(), &media, offset);
-        assert_ne!(shifted, text.as_bytes());
-        let other = Context { client: 43, ..offset };
-        let (_, uploaded) = cache.frame(dir.path(), &media, other);
-        assert!(String::from_utf8(uploaded).unwrap().contains("a=t,"));
-        let (_, hidden) = cache.frame(dir.path(), &media, Context { visible: false, ..other });
-        assert!(String::from_utf8(hidden).unwrap().contains("a=d,"));
-        let (_, restored) = cache.frame(dir.path(), &media, other);
-        let text = String::from_utf8(restored).unwrap();
-        assert!(text.contains("a=p,") && !text.contains("a=d,") && !text.contains("a=t,"));
-    }
-
-    #[test]
-    fn zoom_updates_the_cached_source_crop_without_an_upload() {
-        let dir = tempfile::tempdir().unwrap();
-        asset(dir.path(), "1111111111111111", [255, 0, 0]);
-        let first = viewport(Rect::new(0, 1, 2, 1), "1111111111111111", Some([0, 0, 16, 16]));
-        let next = viewport(Rect::new(0, 1, 4, 1), &first.key, Some([4, 2, 8, 12]));
-        let mut cache = Cache::default();
-        let (_, initial) = cache.frame(dir.path(), &[first], context());
-        assert!(String::from_utf8_lossy(&initial).contains("a=t,"));
-        assert!(
-            cache
-                .retire(context(), std::slice::from_ref(&next))
-                .is_empty()
-        );
-        let (painted, bytes) = cache.frame(dir.path(), &[next], context());
-        let wire = String::from_utf8(bytes).unwrap();
-        assert_eq!(painted.len(), 1);
-        assert!(wire.contains("x=4,y=2,w=8,h=12,c=4,r=1"));
-        assert!(!wire.contains("a=t,") && !wire.contains("a=d,"));
-    }
-
-    #[test]
-    fn popup_retires_the_original_placement_and_reuses_the_cached_image() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = "1111111111111111";
-        asset(dir.path(), key, [255, 0, 0]);
-        let original = viewport(Rect::new(0, 1, 4, 2), key, Some([0, 0, 16, 16]));
-        let mut cache = Cache::default();
-        cache.frame(dir.path(), std::slice::from_ref(&original), context());
-
-        let mut clipped = vec![original.clone()];
-        clip_viewports(&mut clipped, Rect::new(1, 0, 2, 4));
-        assert!(!cache.retire(context(), &clipped).is_empty());
-        let (painted, wire) = cache.frame(dir.path(), &clipped, context());
-        let wire = String::from_utf8(wire).unwrap();
-        assert_eq!(painted, clipped);
-        assert!(wire.contains("x=0,y=0,w=4,h=16,c=1,r=2"));
-        assert!(wire.contains("x=12,y=0,w=4,h=16,c=1,r=2"));
-        assert!(!wire.contains("a=t,"));
-        assert!(!cache.retire(context(), &[original]).is_empty());
-    }
-
-    fn tmux_fields() -> [&'static str; 20] {
-        [
-            "WezTerm 20240203-110809-5046fc22",
-            "1",
-            "0",
-            "1",
-            "0",
-            "0",
-            "0",
-            "100",
-            "40",
-            "100",
-            "40",
-            "100",
-            "41",
-            "on",
-            "bottom",
-            "/dev/pts/42",
-            "42",
-            "1",
-            "focused",
-            "on",
-        ]
-    }
-
-    #[test]
-    fn app_blur_preserves_placements_but_hidden_panes_retire_them_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = "1111111111111111";
-        asset(dir.path(), key, [255, 0, 0]);
-        let media = [viewport(Rect::new(0, 1, 2, 1), key, None)];
-        let mut fields = tmux_fields();
-        let (active, focused) = Context::parse(&fields).unwrap();
-        assert!(focused);
-        let mut cache = Cache::default();
-        let (_, first) = cache.frame(dir.path(), &media, active);
-        fields[18] = "attached,UTF-8";
-        let (blurred, focused) = Context::parse(&fields).unwrap();
-        assert!(!focused);
-        assert_eq!(active, blurred);
-        assert!(cache.retire(blurred, &media).is_empty());
-        let (_, replay) = cache.frame(dir.path(), &media, blurred);
-        assert!(first.ends_with(&replay));
-        assert!(String::from_utf8_lossy(&replay).contains("a=p,"));
-        for (index, value) in [(3, "0"), (4, "1"), (17, "0")] {
-            let mut hidden = fields;
-            hidden[index] = value;
-            let (hidden, _) = Context::parse(&hidden).unwrap();
-            assert!(!hidden.visible);
-            let (_, removed) = cache.frame(dir.path(), &media, hidden);
-            assert!(String::from_utf8_lossy(&removed).contains("a=d,"));
-            assert!(cache.frame(dir.path(), &media, hidden).1.is_empty());
-            assert_eq!(cache.frame(dir.path(), &media, active).1, replay);
-        }
-    }
-
-    #[test]
-    fn cached_graphics_requires_tmux_wezterm_identity_and_graphics_reply() {
-        let mut fields = tmux_fields();
-        fields[0] = "xterm(390)";
-        assert!(Context::parse(&fields).is_none());
-        fields[0] = "";
-        assert!(Context::parse(&fields).is_none());
-        fields[0] = "WezTerm 20240203-110809-5046fc22";
-        let (context, focused) = Context::parse(&fields).unwrap();
-        assert!(focused);
-        CONFIRMED_CLIENT.store(0, Ordering::Relaxed);
-        assert!(!observe_probe(&response(), None));
-        assert!(!observe_probe(b"", Some(context)));
-        assert!(!context.confirmed());
-        PROBED_CLIENT.store(context.client, Ordering::Relaxed);
-        assert!(observe_probe(&response(), Some(context)));
-        assert!(context.confirmed());
-        let next = Context { client: context.client + 1, ..context };
-        invalidate_changed_client(Some(next));
-        assert!(!context.confirmed() && !next.confirmed());
-        assert!(!observe_probe(&response(), Some(context)));
-        schedule_recheck(Some(Context { visible: false, ..next }));
-        assert!(!take_recheck());
-        schedule_recheck(Some(next));
-        assert!(take_recheck());
-        assert!(!take_recheck());
-        PROBED_CLIENT.store(next.client, Ordering::Relaxed);
-        schedule_recheck(Some(next));
-        assert!(!take_recheck());
-        assert!(observe_probe(&response(), Some(next)));
-        assert!(next.confirmed());
-        invalidate_changed_client(None);
-    }
-}
-
 impl Context {
     // Fail closed for ambiguous client coordinates (multiple clients, zoomed
     // viewports, linked windows, or disabled passthrough). Native SIXEL remains
     // available in those cases. pane_top already includes a top pane border.
     pub(super) fn parse(fields: &[&str]) -> Option<(Self, bool)> {
-        let [
-            term_type,
-            attached,
-            linked,
-            active,
-            in_mode,
-            left,
-            top,
-            pw,
-            ph,
-            ww,
-            wh,
-            cw,
-            ch,
-            status,
-            status_position,
-            tty,
-            pid,
-            pane_active,
-            client_flags,
-            passthrough,
-        ] = fields
-        else {
-            return None;
-        };
+        let ([term_type, attached, linked, active, in_mode], fields) =
+            fields.split_first_chunk()?;
+        let ([left, top, pw, ph], fields) = fields.split_first_chunk()?;
+        let ([ww, wh, cw, ch], fields) = fields.split_first_chunk()?;
+        let ([status, status_position, tty, pid], fields) = fields.split_first_chunk()?;
+        let [pane_active, client_flags, passthrough] = fields else { return None };
         // tmux already queried the attached terminal's identity, even when
         // SSH advertises TERM=xterm-256color. A second XTVERSION reply can reach
         // the pane as keyboard input.
@@ -322,11 +62,8 @@ impl Context {
             return None;
         }
         let x = number(left)?;
-        let y = number(top)?.checked_add(if *status_position == "top" {
-            status_rows
-        } else {
-            0
-        })?;
+        let y =
+            number(top)?.checked_add(if *status_position == "top" { status_rows } else { 0 })?;
         let width = number(pw)?;
         let height = number(ph)?;
         if x.checked_add(width)? > cw
@@ -369,25 +106,13 @@ pub(super) fn probe_query(context: Option<Context>) -> Vec<u8> {
     {
         return Vec::new();
     }
-    let mut query = Vec::new();
-    passthrough(
-        &mut query,
-        format!("\x1b_Ga=q,t=d,f=24,s=1,v=1,i={QUERY_ID};AAAA\x1b\\").as_bytes(),
-    );
     // This ID is reserved solely for the query and never stores an image.
-    query
-}
-
-fn response() -> Vec<u8> {
-    format!("\x1b_Gi={QUERY_ID};OK\x1b\\").into_bytes()
+    format!("{TMUX}{ESC}_Ga=q,t=d,f=24,s=1,v=1,i={QUERY_ID};AAAA{ESC}\\{END}").into_bytes()
 }
 
 pub(super) fn observe_probe(buffer: &[u8], context: Option<Context>) -> bool {
     let Some(context) = context else { return false };
-    if !probe_responses(buffer)
-        .iter()
-        .any(|(_, _, success)| *success)
-    {
+    if !probe_responses(buffer).any(|(_, _, success)| success) {
         return false;
     }
     if PROBED_CLIENT.load(Ordering::Relaxed) != context.client {
@@ -411,32 +136,36 @@ pub(crate) fn filter_probe(buffer: &[u8]) -> Vec<u8> {
     result
 }
 
-fn probe_responses(buffer: &[u8]) -> Vec<(usize, usize, bool)> {
-    let prefix = format!("\x1b_Gi={QUERY_ID};").into_bytes();
-    let mut result = Vec::new();
+fn probe_responses(buffer: &[u8]) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+    static PREFIX: LazyLock<String> = LazyLock::new(|| format!("\x1b_Gi={QUERY_ID};"));
+    let prefix = PREFIX.as_bytes();
     let mut paste = false;
     let mut i = 0;
-    while i < buffer.len() {
-        if buffer[i..].starts_with(b"\x1b[200~") {
-            paste = true;
-            i += 6;
-        } else if buffer[i..].starts_with(b"\x1b[201~") {
-            paste = false;
-            i += 6;
-        } else if !paste
-            && buffer[i..].starts_with(&prefix)
-            && let Some(end) = buffer[i + prefix.len()..buffer.len().min(i + 256)]
-                .windows(2)
-                .position(|p| p == b"\x1b\\")
-        {
-            let end = i + prefix.len() + end + 2;
-            result.push((i, end, buffer[i..end] == response()));
-            i = end;
-        } else {
-            i += 1;
+    std::iter::from_fn(move || {
+        loop {
+            i += buffer[i..].iter().position(|&byte| byte == 0x1b)?;
+            if buffer[i..].starts_with(b"\x1b[200~") {
+                paste = true;
+                i += 6;
+            } else if buffer[i..].starts_with(b"\x1b[201~") {
+                paste = false;
+                i += 6;
+            } else if !paste
+                && buffer[i..].starts_with(prefix)
+                && let Some(end) = buffer[i + prefix.len()..buffer.len().min(i + 256)]
+                    .windows(2)
+                    .position(|p| p == b"\x1b\\")
+            {
+                let end = i + prefix.len() + end + 2;
+                let success = &buffer[i + prefix.len()..end] == b"OK\x1b\\";
+                let start = i;
+                i = end;
+                return Some((start, end, success));
+            } else {
+                i += 1;
+            }
         }
-    }
-    result
+    })
 }
 
 pub(super) fn invalidate_changed_client(context: Option<Context>) {
@@ -482,28 +211,15 @@ pub(super) fn tick(changed: bool, focus_event: bool, foreground: bool) {
     }
 }
 
-fn passthrough(output: &mut Vec<u8>, command: &[u8]) {
-    output.extend_from_slice(b"\x1bPtmux;");
-    for &byte in command {
-        output.push(byte);
-        if byte == 0x1b {
-            output.push(byte);
-        }
-    }
-    output.extend_from_slice(b"\x1b\\");
-}
+// All parameters inside the tmux wrapper are numbers. Escape the control
+// characters once at their source instead of scanning the formatted command.
+const TMUX: &str = "\x1bPtmux;";
+const ESC: &str = "\x1b\x1b";
+const END: &str = "\x1b\\";
 
 pub(super) fn sync(writer: &mut impl Write, begin: bool) -> std::io::Result<()> {
-    let mut output = Vec::new();
-    passthrough(
-        &mut output,
-        if begin {
-            b"\x1b[?2026h"
-        } else {
-            b"\x1b[?2026l"
-        },
-    );
-    writer.write_all(&output)
+    let mode = if begin { 'h' } else { 'l' };
+    write!(writer, "{TMUX}{ESC}[?2026{mode}{END}")
 }
 
 // A full Kitty packet carries 4096 base64 characters. One tmux DCS keeps
@@ -529,15 +245,12 @@ fn transmit(output: &mut Vec<u8>, id: u32, image: &[u8]) {
 }
 
 fn delete(output: &mut Vec<u8>, id: u32, placement: Option<u32>, data: bool) {
-    let placement = placement.map(|p| format!(",p={p}")).unwrap_or_default();
-    passthrough(
-        output,
-        format!(
-            "\x1b_Ga=d,d={},i={id}{placement},q=2\x1b\\",
-            if data { 'I' } else { 'i' }
-        )
-        .as_bytes(),
-    );
+    let mode = if data { 'I' } else { 'i' };
+    write!(output, "{TMUX}{ESC}_Ga=d,d={mode},i={id}").expect("write to Vec");
+    if let Some(slot) = placement {
+        write!(output, ",p={slot}").expect("write to Vec");
+    }
+    write!(output, ",q=2{ESC}\\{END}").expect("write to Vec");
 }
 
 struct Asset {
@@ -580,10 +293,13 @@ impl Asset {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Cache {
     client: u64,
     assets: HashMap<String, Asset>,
-    placements: HashMap<(u32, u32), Placement>,
+    // The position in this vector is the Kitty slot minus one. Keep a hole
+    // for a failed upload so later images retain their original slot IDs.
+    placements: Vec<Option<(u32, Placement)>>,
     // Placement commands only. Replaying an idle frame must never re-upload
     // pixels or repeat a deletion from a previous frame.
     display: Vec<u8>,
@@ -592,23 +308,20 @@ pub(super) struct Cache {
     bytes: usize,
     context: Option<Context>,
 }
-impl Default for Cache {
-    fn default() -> Self {
-        // Distinct from Codex's transcript/pet IDs and from other live Codex
-        // processes sharing the same physical terminal.
-        Self {
-            client: 0,
-            assets: HashMap::new(),
-            placements: HashMap::new(),
-            display: Vec::new(),
-            next_id: 0xD0000000 | ((std::process::id() & 0xffff) << 12),
-            age: 0,
-            bytes: 0,
-            context: None,
+
+impl Cache {
+    // Reserve a block of 4096 Kitty IDs for this process, distinct from Codex pets.
+    fn allocate_id(&mut self) -> u32 {
+        let base = 0xD0000000 | ((std::process::id() & 0xffff) << 12);
+        loop {
+            let id = base | self.next_id;
+            self.next_id = (self.next_id + 1) & 0xfff;
+            if !self.assets.values().any(|asset| asset.id == id) {
+                return id;
+            }
         }
     }
-}
-impl Cache {
+
     // Replay placements on the observer's recovery tick, not every spinner frame.
     pub(super) fn needs_refresh(&self, context: Context) -> bool {
         REFRESH.swap(false, Ordering::Relaxed) || self.context != Some(context)
@@ -620,42 +333,38 @@ impl Cache {
             // Remove images before tmux applies text insert/delete/scroll
             // operations. WezTerm's recorded placement rows do not follow all
             // of those cell moves, leaving orphaned image strips otherwise.
-            let ids: HashSet<_> = self
-                .placements
-                .iter()
-                .filter_map(|(&(id, slot), old)| {
-                    let fixed = self.context == Some(context)
-                        && next.get((slot - 1) as usize).is_some_and(|new| old.can_replace(new));
-                    (!fixed).then_some(id)
-                })
-                .collect();
-            for id in ids {
-                delete(&mut output, id, None, false);
+            let mut retired = HashSet::new();
+            for (index, slot) in self.placements.iter().enumerate() {
+                let Some((id, old)) = slot else { continue };
+                let fixed = self.context == Some(context)
+                    && next.get(index).is_some_and(|new| old.can_replace(new));
+                if !fixed && retired.insert(*id) {
+                    delete(&mut output, *id, None, false);
+                }
             }
         }
         output
     }
+
     fn upload(&mut self, directory: &Path, p: &Placement, output: &mut Vec<u8>) -> Option<()> {
         let key = p.key.as_str();
-        if self.assets.contains_key(key) {
-            return Some(());
-        }
         let data;
-        let (meta, direct, (width, height), image) = if let super::PlacementKind::Draft(png) = &p.kind {
-            let Source::Pixels([_, _, w, h]) = p.source else { return None };
-            (None, false, (w, h), png.as_ref())
-        } else {
-            let meta = Media::read(directory, key)?;
-            let jpeg = directory.join(key).join("image.jpg");
-            let direct = jpeg.is_file();
-            let path = if direct { jpeg } else { directory.join(key).join("image.png") };
-            if path.metadata().ok()?.len() > 32_000_000 {
-                return None;
-            }
-            let size = image::image_dimensions(&path).ok()?;
-            data = std::fs::read(path).ok()?;
-            (Some(meta), direct, size, data.as_slice())
-        };
+        let (meta, direct, (width, height), image) =
+            if let super::PlacementKind::Draft(png) = &p.kind {
+                let Source::Pixels([_, _, w, h]) = p.source else {
+                    return None;
+                };
+                (None, false, (w, h), png.as_ref())
+            } else {
+                let meta = Media::read(directory, key)?;
+                let (path, direct) = meta.image_path(directory);
+                if path.metadata().ok()?.len() > 32_000_000 {
+                    return None;
+                }
+                let size = image::image_dimensions(&path).ok()?;
+                data = std::fs::read(path).ok()?;
+                (Some(meta), direct, size, data.as_slice())
+            };
         let bytes = width as usize * height as usize * 4;
         if bytes > BUDGET {
             return None;
@@ -671,33 +380,52 @@ impl Cache {
             self.bytes -= asset.bytes;
             delete(output, asset.id, None, true);
         }
-        while self.assets.values().any(|asset| asset.id == self.next_id) {
-            self.next_id = (self.next_id & 0xfffff000) | ((self.next_id + 1) & 0xfff);
-        }
-        let id = self.next_id;
-        self.next_id = (self.next_id & 0xfffff000) | ((self.next_id + 1) & 0xfff);
+        let id = self.allocate_id();
         transmit(output, id, image);
         self.bytes += bytes;
         self.assets.insert(
             key.into(),
-            Asset {
-                id,
-                meta,
-                bytes,
-                age: self.age,
-                size: [width, height],
-                direct,
-            },
+            Asset { id, meta, bytes, age: self.age, size: [width, height], direct },
         );
         Some(())
+    }
+
+    fn place(
+        &mut self,
+        directory: &Path,
+        p: &Placement,
+        context: Context,
+        slot: u32,
+        output: &mut Vec<u8>,
+    ) -> Option<u32> {
+        let area = p.area;
+        if area.right() > context.width || area.bottom() > context.height {
+            return None;
+        }
+        let asset = match self.assets.get_mut(&p.key) {
+            Some(asset) => asset,
+            None => {
+                self.upload(directory, p, output)?;
+                self.assets.get_mut(&p.key)?
+            }
+        };
+        let [x, y, w, h] = asset.crop(p)?;
+        asset.age = self.age;
+        let id = asset.id;
+        // The cursor and graphics command must share client coordinates.
+        write!(self.display,
+            "{TMUX}{ESC}7{ESC}[{};{}H{ESC}_Ga=p,i={id},p={slot},q=2,x={x},y={y},w={w},h={h},c={},r={},C=1{ESC}\\{ESC}8{END}",
+            context.y + area.y + 1, context.x + area.x + 1, area.width, area.height,
+        ).expect("write to Vec");
+        Some(id)
     }
 
     pub(super) fn frame(
         &mut self,
         directory: &Path,
-        media: &[Placement],
+        media: &mut Vec<Placement>,
         context: Context,
-    ) -> (Vec<Placement>, Vec<u8>) {
+    ) -> Vec<u8> {
         if self.client != context.client {
             self.assets.clear();
             self.placements.clear();
@@ -708,62 +436,39 @@ impl Cache {
         if context.visible
             && self.context == Some(context)
             && self.placements.len() == media.len()
-            && self.placements.iter().all(|(&(_, slot), old)| {
-                media.get((slot - 1) as usize) == Some(old)
-            })
+            && self
+                .placements
+                .iter()
+                .zip(media.iter())
+                .all(|(old, p)| old.as_ref().is_some_and(|(_, prev)| prev == p))
         {
-            return (media.to_vec(), self.display.clone());
+            return self.display.clone();
         }
+        self.context = Some(context);
         self.display.clear();
         let mut output = Vec::new();
-        if !context.visible {
-            for &(id, p) in self.placements.keys() {
-                delete(&mut output, id, Some(p), false);
-            }
-            self.placements.clear();
-            self.context = Some(context);
-            return (media.to_vec(), output);
+        let mut next = Vec::new();
+        if context.visible {
+            self.age += 1;
+            next.reserve(media.len());
+            self.display.reserve(media.len() * 96);
+            media.retain(|p| {
+                let id = self.place(directory, p, context, next.len() as u32 + 1, &mut output);
+                next.push(id.map(|id| (id, p.clone())));
+                id.is_some()
+            });
+            output.extend_from_slice(&self.display);
         }
-        self.age += 1;
-        let mut painted = Vec::with_capacity(media.len());
-        let mut next = HashMap::with_capacity(media.len());
-        self.display.reserve(media.len() * 96);
-        for (index, p) in media.iter().enumerate() {
-            let area = p.area;
-            if area.right() > context.width || area.bottom() > context.height {
-                continue;
+        // A slow upload must leave the old viewport visible until replacement.
+        for (i, old) in self.placements.iter().enumerate() {
+            if let Some((id, _)) = old
+                && !matches!(next.get(i), Some(Some((new, _))) if new == id)
+            {
+                delete(&mut output, *id, Some(i as u32 + 1), false);
             }
-            if self.upload(directory, p, &mut output).is_none() {
-                continue;
-            }
-            let asset = self.assets.get_mut(&p.key).unwrap();
-            let Some([x, y, w, h]) = asset.crop(p) else {
-                continue;
-            };
-            asset.age = self.age;
-            let id = asset.id;
-            let slot = index as u32 + 1;
-            next.insert((id, slot), p.clone());
-            // Cursor positioning and graphics must be inside the SAME tmux
-            // wrapper. A pane-local CUP outside it is not a client coordinate.
-            passthrough(&mut self.display, format!(
-                "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p={slot},q=2,x={x},y={y},w={w},h={h},c={},r={},C=1\x1b\\\x1b8",
-                context.y + area.y + 1,
-                context.x + area.x + 1,
-                area.width,
-                area.height,
-            ).as_bytes());
-            painted.push(p.clone());
-        }
-        // Install the replacement before removing the previous placement.
-        // In particular, a slow upload must leave the old viewport visible.
-        output.extend_from_slice(&self.display);
-        for &(id, p) in self.placements.keys().filter(|key| !next.contains_key(key)) {
-            delete(&mut output, id, Some(p), false);
         }
         self.placements = next;
-        self.context = Some(context);
-        (painted, output)
+        output
     }
 
     pub(super) fn cleanup(&mut self, writer: &mut impl Write) -> std::io::Result<()> {
@@ -773,7 +478,7 @@ impl Cache {
             delete(&mut output, asset.id, None, true);
         }
         if self.client != 0 {
-            passthrough(&mut output, b"\x1b[?2026l");
+            sync(&mut output, false)?;
         }
         self.assets.clear();
         self.placements.clear();

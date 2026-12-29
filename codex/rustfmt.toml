@@ -1,0 +1,5 @@
+# Keep short calls and expressions on one line within rustfmt's 100-column limit.
+use_small_heuristics = "Max"
+struct_lit_width = 64
+chain_width = 88
+single_line_if_else_max_width = 72

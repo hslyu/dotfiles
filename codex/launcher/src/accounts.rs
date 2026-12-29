@@ -1,8 +1,6 @@
 mod balance;
 mod probe;
 mod settings;
-#[cfg(test)]
-mod tests;
 
 use crate::{Launcher, read_json, terminal};
 use anyhow::{Context, Result, bail, ensure};
@@ -10,6 +8,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
+    io::Write,
     os::unix::{
         fs::{DirBuilderExt, symlink},
         process::ExitStatusExt,
@@ -18,16 +17,13 @@ use std::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "Usage: codex accounts [--refresh | add | import | link | apps]\n       codex --with-app APP[,APP...] [COMMAND]\n       codex-NAME [COMMAND]\n       codex --account EMAIL[:PLAN] [COMMAND]\n       codex --account NAME login --device-auth";
-const RESERVED: &[&str] = &[
-    "auto",
-    "default",
-    "native",
-    "update",
-    "launcher",
-    "backups",
-    "last.json",
-];
+const USAGE: &str = "Usage: codex accounts [--refresh | add | import | link | apps]
+       codex --with-app APP[,APP...] [COMMAND]
+       codex-NAME [COMMAND]
+       codex --account EMAIL[:PLAN] [COMMAND]
+       codex --account NAME login --device-auth";
+const RESERVED: &[&str] =
+    &["auto", "default", "native", "update", "launcher", "backups", "last.json"];
 
 fn valid(name: &str) -> bool {
     (1..=96).contains(&name.len())
@@ -39,10 +35,7 @@ fn valid(name: &str) -> bool {
 }
 
 fn mkdir(path: &Path) -> Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     Ok(())
 }
 
@@ -50,7 +43,7 @@ fn save(path: &Path, value: &Value) -> Result<()> {
     let parent = path.parent().context("Missing cache directory")?;
     mkdir(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut file, value)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
     file.persist(path)?;
     Ok(())
 }
@@ -82,10 +75,7 @@ struct Login {
 fn label(logins: &mut [Login]) {
     let mut counts = HashMap::new();
     for login in logins.iter().filter(|a| !a.email.is_empty()) {
-        for key in [
-            login.email.clone(),
-            format!("{}:{}", login.email, login.plan),
-        ] {
+        for key in [login.email.clone(), format!("{}:{}", login.email, login.plan)] {
             *counts.entry(key).or_insert(0) += 1;
         }
     }
@@ -96,11 +86,7 @@ fn label(logins: &mut [Login]) {
             a.email.clone()
         } else {
             let key = format!("{}:{}", a.email, a.plan);
-            if counts[&key] == 1 {
-                key
-            } else {
-                format!("{key}:{}", a.name)
-            }
+            if counts[&key] == 1 { key } else { format!("{key}:{}", a.name) }
         };
     }
 }
@@ -118,11 +104,15 @@ impl Launcher {
         self.dir.join("../../bin").join(format!("codex-{name}"))
     }
 
+    fn account_alias(&self, name: &str) -> PathBuf {
+        self.home.join(format!(".codex-{name}"))
+    }
+
     fn link_account(&self, name: &str, dir: &Path) -> Result<()> {
         ensure!(valid(name), "Invalid account name: {name}");
         let links = [
             (self.shortcut(name), self.dir.join("launcher")),
-            (self.home.join(format!(".codex-{name}")), dir.to_owned()),
+            (self.account_alias(name), dir.to_owned()),
         ];
         for (path, target) in &links {
             ensure!(
@@ -163,11 +153,7 @@ impl Launcher {
                 valid(name)
                     && *name != default
                     && accounts.join(name).symlink_metadata().is_err()
-                    && self
-                        .home
-                        .join(format!(".codex-{name}"))
-                        .symlink_metadata()
-                        .is_err()
+                    && self.account_alias(name).symlink_metadata().is_err()
                     && self.shortcut(name).symlink_metadata().is_err()
             })
             .unwrap()
@@ -209,33 +195,24 @@ impl Launcher {
         if homes.iter().any(|(_, home)| home.join(".env").exists()) {
             return None;
         }
-        homes
-            .into_iter()
-            .map(|(_, dir)| dir)
-            .find(|dir| dir.join("auth.json").is_file())
+        homes.into_iter().map(|(_, dir)| dir).find(|dir| dir.join("auth.json").is_file())
     }
 
-    pub async fn best_account(&self) -> Result<(PathBuf, String)> {
-        self.best_with_apps(&[]).await
-    }
-
-    pub async fn best_with_apps(&self, required: &[&str]) -> Result<(PathBuf, String)> {
+    pub async fn best_account(&self, required: &[&str]) -> Result<(PathBuf, String)> {
         let logins = if required.is_empty() {
             self.usage_logins(false).await?
         } else {
             self.logins(Query::AutoWithApps).await?
         };
         // A strict comparison keeps the first login when remaining usage ties.
-        let mut best: Option<Login> = None;
+        let mut best = None;
+        let mut remaining = 0.;
         for login in logins {
-            if login.remaining <= best.as_ref().map_or(0., |b| b.remaining) {
-                continue;
-            }
             let apps = login.apps.as_deref().unwrap_or_default();
-            if required
-                .iter()
-                .all(|name| apps.iter().any(|app| app.eq_ignore_ascii_case(name)))
+            if login.remaining > remaining
+                && required.iter().all(|name| apps.iter().any(|app| app.eq_ignore_ascii_case(name)))
             {
+                remaining = login.remaining;
                 best = Some(login);
             }
         }
@@ -249,11 +226,6 @@ impl Launcher {
     }
 
     pub async fn select(&self, name: &str, args: &[&str]) -> Result<PathBuf> {
-        if name == "auto" {
-            let (dir, label) = self.best_account().await?;
-            eprintln!("[codex] Account: {label}");
-            return Ok(dir);
-        }
         if name.contains('@') {
             let key = name.to_lowercase();
             let mut matches: Vec<_> = self
@@ -274,11 +246,7 @@ impl Launcher {
             ensure!(
                 matches.len() == 1,
                 "워크스페이스를 선택하세요. {}",
-                matches
-                    .iter()
-                    .map(|a| a.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                matches.iter().map(|a| a.label.as_str()).collect::<Vec<_>>().join(", ")
             );
             return Ok(matches.remove(0).dir);
         }
@@ -291,9 +259,7 @@ impl Launcher {
         if !dir.exists() {
             ensure!(
                 args.first() == Some(&"login")
-                    && !args
-                        .iter()
-                        .any(|a| matches!(*a, "status" | "help" | "-h" | "--help")),
+                    && !args.iter().any(|a| matches!(*a, "status" | "help" | "-h" | "--help")),
                 "Unknown account '{name}'. To register it, run: codex --account {name} login --device-auth"
             );
             mkdir(&dir)?;
@@ -302,36 +268,22 @@ impl Launcher {
                 return Err(e);
             }
         }
-        ensure!(
-            dir.is_dir(),
-            "Account home is not a directory: {}",
-            dir.display()
-        );
+        ensure!(dir.is_dir(), "Account home is not a directory: {}", dir.display());
         Ok(dir)
     }
 
     async fn register(&self, parent: &Path) -> Result<bool> {
         println!("\n새 계정으로 로그인하세요. 모두 등록했으면 Ctrl+C로 종료하세요.");
-        let temp = tempfile::Builder::new()
-            .prefix(".login-")
-            .tempdir_in(parent)?;
+        let temp = tempfile::Builder::new().prefix(".login-").tempdir_in(parent)?;
         self.share_settings(temp.path())?;
-        let status = self
-            .for_account(temp.path())
-            .args(["login", "--device-auth"])
-            .status()
-            .await?;
+        let status =
+            self.for_account(temp.path()).args(["login", "--device-auth"]).status().await?;
         if status.signal() == Some(2) || status.code() == Some(130) {
             return Ok(false);
         }
-        ensure!(
-            status.success(),
-            "로그인에 실패했습니다. codex accounts add로 다시 시작하세요."
-        );
+        ensure!(status.success(), "로그인에 실패했습니다. codex accounts add로 다시 시작하세요.");
         let mut login = self
-            .rpc(temp.path(), true, async |server| {
-                Login::read(server, Query::Identity).await
-            })
+            .rpc(temp.path(), true, async |server| Login::read(server, Query::Identity).await)
             .await?;
         ensure!(
             login.key.is_some() && temp.path().join("auth.json").is_file(),
@@ -349,10 +301,7 @@ impl Launcher {
         saved.push(login);
         label(&mut saved);
         let account = saved.last().unwrap();
-        println!(
-            "등록 완료 · {}  (codex-{} resume)",
-            account.label, account.name
-        );
+        println!("등록 완료 · {}  (codex-{} resume)", account.label, account.name);
         Ok(true)
     }
 

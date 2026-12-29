@@ -13,10 +13,7 @@ impl ChatWidget {
             models.retain(|p| p.show_in_picker);
         }
         if self.side_conversation_active() {
-            return models
-                .into_iter()
-                .filter_map(Self::side_model_preset)
-                .collect();
+            return models.into_iter().filter_map(Self::side_model_preset).collect();
         }
         // Keep catalog order within the regular models, after the quick auto modes.
         if !reserve {
@@ -66,15 +63,10 @@ impl ChatWidget {
         if direction == ReasoningShortcutDirection::Lower {
             models.reverse();
         }
-        let index = models
-            .iter()
-            .position(|p| p.model == self.current_model())?;
+        let index = models.iter().position(|p| p.model == self.current_model())?;
         for model in models.into_iter().skip(index + 1) {
             let mut levels = reasoning_choices(&model).into_iter().filter(|effort| {
-                !matches!(
-                    effort,
-                    ReasoningEffortConfig::Ultra | ReasoningEffortConfig::Persistent
-                )
+                !matches!(effort, ReasoningEffortConfig::Ultra | ReasoningEffortConfig::Persistent)
             });
             let edge = match direction {
                 ReasoningShortcutDirection::Raise => levels.next(),

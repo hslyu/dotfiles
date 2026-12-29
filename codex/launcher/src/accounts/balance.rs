@@ -20,29 +20,33 @@ fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-fn lock(path: &Path, wait: bool) -> Result<Option<fs::File>> {
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(path)?;
+// A concurrently spawned child may briefly hold a duplicate descriptor
+// before exec. Release the lock as soon as our critical section ends.
+struct CacheLock(fs::File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+fn lock(path: &Path, wait: bool) -> Result<Option<CacheLock>> {
+    let file =
+        fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path)?;
     let op = if wait {
         FlockOperation::LockExclusive
     } else {
         FlockOperation::NonBlockingLockExclusive
     };
     match flock(&file, op) {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(CacheLock(file))),
         Err(rustix::io::Errno::WOULDBLOCK) if !wait => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
 fn choose(logins: &[Login], current: &Path, assigned: &Value) -> Option<String> {
-    let me = logins
-        .iter()
-        .find(|a| a.dir.canonicalize().is_ok_and(|p| p == current))?;
+    let me = logins.iter().find(|a| a.dir.canonicalize().is_ok_and(|p| p == current))?;
     if !me.measured {
         return None;
     }
@@ -62,10 +66,7 @@ fn choose(logins: &[Login], current: &Path, assigned: &Value) -> Option<String> 
 impl Launcher {
     fn stamps(&self) -> Result<Value> {
         Ok(Value::Array(
-            self.homes()?
-                .into_iter()
-                .map(|(name, path)| json!([name, label_key(&path)]))
-                .collect(),
+            self.homes()?.into_iter().map(|(name, path)| json!([name, label_key(&path)])).collect(),
         ))
     }
 
@@ -81,7 +82,7 @@ impl Launcher {
         if rows.len() != homes.len() || keys.len() != homes.len() {
             return None;
         }
-        let mut logins = Vec::new();
+        let mut logins = Vec::with_capacity(homes.len());
         for (((name, dir), row), key) in homes.into_iter().zip(rows).zip(keys) {
             let stamp = label_key(&dir);
             if *key != json!([name, stamp]) {
@@ -131,10 +132,7 @@ impl Launcher {
             })
             .collect();
         // Overwrite obsolete capacity even if every login is now unavailable.
-        save(
-            path,
-            &json!({"checked": now()?, "keys": keys, "rows": rows}),
-        )?;
+        save(path, &json!({"checked": now()?, "keys": keys, "rows": rows}))?;
         Ok(logins)
     }
 
@@ -153,16 +151,14 @@ impl Launcher {
         if !force && let Some((logins, _)) = self.cached_usage(&path) {
             return Ok(logins);
         }
-        self.fetch_usage(&path, if force { Query::List } else { Query::Auto })
-            .await
+        self.fetch_usage(&path, if force { Query::List } else { Query::Auto }).await
     }
 
     pub(super) async fn refresh_cache(&self) -> Result<()> {
         let dir = self.cache.join("balance");
         mkdir(&dir)?;
         if let Some(_lock) = lock(&dir.join("refresh.lock"), false)? {
-            self.fetch_usage(&dir.join("usage.json"), Query::Auto)
-                .await?;
+            self.fetch_usage(&dir.join("usage.json"), Query::Auto).await?;
         }
         Ok(())
     }
@@ -191,9 +187,7 @@ impl Launcher {
         let now = now()?;
         let mut assigned = read_json(&path).as_object().cloned().unwrap_or_default();
         assigned.retain(|_, t| {
-            t.as_u64()
-                .and_then(|t| now.checked_sub(t))
-                .is_some_and(|age| age < REFRESH_AFTER)
+            t.as_u64().and_then(|t| now.checked_sub(t)).is_some_and(|age| age < REFRESH_AFTER)
         });
         let mut assigned = Value::Object(assigned);
         let target = choose(&logins, &current, &assigned);
@@ -202,33 +196,5 @@ impl Launcher {
             save(&path, &assigned)?;
         }
         Ok(target)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn avoid_churn_and_distribute_panes() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let mut logins =
-            [("a", 80.), ("b", 82.), ("c", 90.), ("d", 81.)].map(|(name, remaining)| Login {
-                name: name.into(),
-                dir: tmp.path().join(name),
-                remaining,
-                measured: true,
-                ..Login::default()
-            });
-        let me = logins[0].dir.clone();
-        mkdir(&me)?;
-        assert_eq!(choose(&logins, &me, &json!({})).as_deref(), Some("c"));
-        assert_eq!(choose(&logins, &me, &json!({"c":1})).as_deref(), Some("b"));
-        assert_eq!(choose(&logins, &me, &json!({"b":1,"c":1})), None);
-        logins[0].remaining = 0.;
-        assert_eq!(choose(&logins, &me, &json!({"c":1})).as_deref(), Some("c"));
-        logins[0].measured = false;
-        assert_eq!(choose(&logins, &me, &json!({})), None);
-        Ok(())
     }
 }

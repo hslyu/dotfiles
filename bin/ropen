@@ -212,7 +212,8 @@ else
     if [ "$ROPEN_MKDIR" = 1 ]; then mkdir -p "$cache"; fi
     [ -d "$cache" ] || { echo "ropen: no cache directory" >&2; exit 1; }
     # Only our marked entries expire; keep the root and unrelated files intact.
-    find "$cache" -type d ! -path "$cache" -prune -mtime +6 -exec sh -c '
+    # Count full 24-hour periods even when macOS find defaults to rounding up.
+    COMMAND_MODE=unix2003 find "$cache" -type d ! -path "$cache" -prune -mtime +0 -exec sh -c '
         for entry do
             if [ -f "$entry/.ropen-cache" ]; then rm -rf -- "$entry"; fi
         done

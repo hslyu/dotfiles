@@ -17,15 +17,13 @@ import uuid
 
 
 STATE_TABLES = (
-    'projects',
-    'project_roots',
-    'thread_sections',
-    'thread_dynamic_tools',
-    'thread_spawn_edges',
-    'thread_attachments',
-    'thread_read_receipts',
-    'guardian_review_feedback',
-    'session_model_ids',
+    'projects', 'project_roots', 'thread_sections', 'thread_dynamic_tools', 'thread_spawn_edges',
+    'thread_attachments', 'thread_read_receipts', 'guardian_review_feedback', 'session_model_ids',
+)
+# Retain the destination's organization when importing a newer rollout.
+LOCAL_FIELDS = (
+    'archived', 'archived_at', 'name', 'title', 'is_pinned', 'thread_section_id',
+    'section_position', 'section_entered_at_ms', 'project_id',
 )
 BLOCK_SIZE = 1024 * 1024
 
@@ -142,17 +140,16 @@ def append_names(home, names):
 
 
 def stage_rollout(source, staged):
+    def snapshot():
+        info = source.stat()
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
     with staged.open('xb') as target:
         os.fchmod(target.fileno(), 0o600)
         for _ in range(3):
-            before = source.stat()
+            before = snapshot()
             shutil.copyfile(source, staged)
-            after = source.stat()
-            if (before.st_ino, before.st_size, before.st_mtime_ns) == (
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-            ):
+            if snapshot() == before:
                 break
         else:
             raise ValueError(f'Rollout changed while importing: {source}')
@@ -201,12 +198,13 @@ def publish_rollouts(scope, destination, lock_dir, target, selected, staging):
         previous = target.execute('SELECT * FROM threads WHERE id = ?', (thread_id,)).fetchone()
         path = rollout(destination, previous) if previous else destination / source.relative_to(home)
         staged = staging / thread_id
-        order = compare(staged, path) if path.exists() else None
-        if previous and order in (-1, 0):
-            continue
+        order = None
         if path.exists():
             writer = lock_dir / f'{thread_id}.lock'
             if writer.exists():
+                # An active writer is harmless if its copy is already at least as new.
+                if previous and compare(staged, path) in (-1, 0):
+                    continue
                 scope.enter_context(locked(writer, 'r+b', fcntl.LOCK_EX | fcntl.LOCK_NB))
             order = compare(staged, path)
             if order is None or (not previous and order == -1):
@@ -214,18 +212,8 @@ def publish_rollouts(scope, destination, lock_dir, target, selected, staging):
             if previous and order in (-1, 0):
                 continue
         if previous:
-            for column in (
-                'archived',
-                'archived_at',
-                'name',
-                'title',
-                'is_pinned',
-                'thread_section_id',
-                'section_position',
-                'section_entered_at_ms',
-                'project_id',
-            ):
-                if column in previous.keys() and column in row:
+            for column in LOCAL_FIELDS:
+                if column in row and column in previous.keys():
                     row[column] = previous[column]
         row['rollout_path'] = str(path)
         pending.append((staged, path, order, row))

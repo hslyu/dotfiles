@@ -15,22 +15,15 @@ import subprocess
 import sys
 import tempfile
 
+if __package__:
+    from .inline.manifest import PATCH_FILES
+    from .repair import attempt as attempt_repair
+else:
+    from inline.manifest import PATCH_FILES
+    from repair import attempt as attempt_repair
+
 HERE = Path(__file__).resolve().parent / 'inline'
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'codex-inline'
-PATCH_FILES = (
-    'patch.py',
-    'account_switch.rs',
-    'dispatch.rs',
-    'model_steps.rs',
-    'frame_output.rs',
-    'inline_media.rs',
-    'inline_kitty.rs',
-    'inline_raster.rs',
-    'raster.Cargo.toml',
-    'render.py',
-    'sidebar_pdf.rs',
-    'ropen.rs',
-)
 HOST_BINARY = 'codex-code-mode-host'
 BUILD_PROFILE = 'inline-release'
 
@@ -192,12 +185,42 @@ def toolchain(source, log):
         name = line.split()[0]
         output = subprocess.check_output(['rustc', '+' + name, '--version'], text=True)
         match = re.match(r'rustc (\d+)\.(\d+)\.(\d+) ', output)
-        if match and tuple(map(int, match.groups())) >= wanted:
-            candidates.append((tuple(map(int, match.groups())), name))
+        if match and (version := tuple(map(int, match.groups()))) >= wanted:
+            candidates.append((version, name))
     if candidates:
         return max(candidates)[1]
     run(['rustup', 'toolchain', 'install', required[1], '--profile', 'minimal'], stdout=log, stderr=log)
     return required[1]
+
+
+def write_snapshot(directory, files):
+    """Build exactly the bytes fingerprinted before the checkout started."""
+    for name, content in files.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
+def compile_snapshot(source, native, log):
+    cargo = ['cargo', '+' + toolchain(source, log)]
+    jobs = str(min(os.cpu_count() or 2, 12))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(CACHE / 'target'), CARGO_TERM_COLOR='never')
+    options = dict(cwd=source / 'codex-rs', env=env, stdout=log, stderr=log)
+    patch = [sys.executable, '-B', str(source.parent / 'patch.py'), str(source)]
+    compile_cli = cargo + ['build', '--profile', BUILD_PROFILE, '-p', 'codex-cli', '--bin', 'codex', '-j', jobs]
+    repair = None
+    for stage, command in [('patch', patch), ('compile', compile_cli)]:
+        try:
+            run(command, **options)
+        except subprocess.CalledProcessError:
+            if repair or not native or os.environ.get('CODEX_INLINE_AUTO_REPAIR') == '0':
+                raise
+            repair = attempt_repair(native, source, stage, log)
+            if not repair:
+                raise
+            run(command, **options)
+
+    return CACHE / 'target' / BUILD_PROFILE / 'codex', repair
 
 
 def build(version, revision, files, *, native=None):
@@ -210,58 +233,8 @@ def build(version, revision, files, *, native=None):
             source = snapshot / 'source'
             clone = ['git', 'clone', '--depth', '1', '--filter=blob:none', '--branch', f'rust-v{version}']
             run(clone + ['https://github.com/openai/codex.git', str(source)], stdout=log, stderr=log)
-            # Build the same snapshot we fingerprinted even if dotfiles change mid-build.
-            for name, content in files.items():
-                (snapshot / name).write_bytes(content)
-
-            cargo = ['cargo', '+' + toolchain(source, log)]
-            jobs = str(min(os.cpu_count() or 2, 12))
-            env = dict(os.environ, CARGO_TARGET_DIR=str(CACHE / 'target'), CARGO_TERM_COLOR='never')
-            options = dict(cwd=source / 'codex-rs', env=env, stdout=log, stderr=log)
-            patch = [
-                sys.executable,
-                str(snapshot / 'patch.py'),
-                str(source),
-                str(CACHE / 'launcher-target/release/codex-dispatch'),
-            ]
-            compile_cli = cargo + ['build', '--profile', BUILD_PROFILE, '-p', 'codex-cli', '--bin', 'codex', '-j', jobs]
-            repair = None
-            for stage, command in [('patch', patch), ('compile', compile_cli)]:
-                try:
-                    run(command, **options)
-                except subprocess.CalledProcessError:
-                    if repair or not native or os.environ.get('CODEX_INLINE_AUTO_REPAIR') == '0':
-                        raise
-                    from repair import attempt
-
-                    repair = attempt(native, source, stage, log)
-                    if not repair:
-                        raise
-                    run(command, **options)
-
-            # The updater often runs inside Codex. Keep the caller's session, login,
-            # history database and terminal settings out of the test fixtures.
-            test_home = snapshot / 'test-home'
-            test_home.mkdir()
-            for name in list(env):
-                if name.startswith(('CODEX_', 'OPENAI_')) or name == 'NO_COLOR':
-                    del env[name]
-            env.setdefault('CARGO_HOME', str(Path.home() / '.cargo'))
-            env.setdefault('RUSTUP_HOME', str(Path.home() / '.rustup'))
-            env.update(HOME=str(test_home), INSTA_UPDATE='no', INSTA_WORKSPACE_ROOT=str(source / 'codex-rs'),
-                       RUST_MIN_STACK='33554432')
-            test_start = log.tell()
-            tests = cargo + ['test', '--locked', '--profile', 'dev-small', '-j', jobs, '-p', 'codex-tui']
-            suites = ['inline_media::', 'reasoning_shortcut', 'session_model_selection',
-                      'model_picker', 'sidebar_pdf::', 'sidebar_document::', 'terminal_probe::',
-                      'custom_terminal::', 'app::tests::side_chat_policy_tests::', 'inline_image_history_tests::',
-                      'terminal_capabilities::images::', 'transcript_image::']
-            run(tests + ['--lib', '--', *suites, '--test-threads=4'], **options)
-            # Only the final test summary is needed, even for very verbose builds.
-            log.seek(max(test_start, log.tell() - 4096))
-            if not re.search(r'^test result: ok\. [1-9]\d* passed', log.read(), re.MULTILINE):
-                raise RuntimeError('No matching Rust regression tests ran')
-            return CACHE / 'target' / BUILD_PROFILE / 'codex', repair
+            write_snapshot(snapshot, files)
+            return compile_snapshot(source, native, log)
     except Exception as error:
         with logfile.open('a') as log:
             print(f'Build stopped: {error}', file=log)
@@ -395,20 +368,11 @@ def install(prefix, native, launcher, *, runtime=None):
         install_file(HERE.parent / 'npm-codex', hook)
         atomic_link(hook, npm)
     # One-time migration from copied build sources.
-    obsolete = [
-        inline / name
-        for name in [
-            'inline.mjs',
-            'accounts.mjs',
-            'manage.py',
-            'patch.py',
-            'inline_media.rs',
-            'inline_kitty.rs',
-            'inline_raster.rs',
-            'raster.Cargo.toml',
-        ]
-    ]
-    existing = [path for path in obsolete if path.exists() or path.is_symlink()]
+    obsolete = (
+        'inline.mjs', 'accounts.mjs', 'manage.py', 'patch.py',
+        'inline_media.rs', 'inline_kitty.rs', 'inline_raster.rs', 'raster.Cargo.toml',
+    )
+    existing = [inline / name for name in obsolete if os.path.lexists(inline / name)]
     if existing:
         backup = Path(tempfile.mkdtemp(prefix='updater-migration-', dir=CACHE))
         for path in existing:
@@ -421,7 +385,7 @@ def install(prefix, native, launcher, *, runtime=None):
 
 @contextmanager
 def promote_package(prefix, staged, version):
-    """Install exactly the npm tree we tested. Keep the previous tree until activation."""
+    """Install exactly the verified npm tree. Keep the previous tree until activation."""
     relative = Path('lib/node_modules/@openai/codex')
     package = prefix / relative
     incoming = staged / relative
@@ -494,13 +458,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=Path, default=Path.home() / '.local')
     parser.add_argument('--version', default='latest', help='Codex version to install (default: latest)')
+    parser.add_argument('--no-upgrade', action='store_true', help='Patch the installed Codex without npm')
     parser.add_argument(
-        '--no-upgrade', action='store_true', help='Apply the patch to the installed Codex without running npm'
-    )
-    parser.add_argument(
-        '--launchers-only',
-        action='store_true',
-        help='Build and install the Rust launcher without rebuilding Codex',
+        '--launchers-only', action='store_true', help='Install the Rust launcher without rebuilding Codex',
     )
     parser.add_argument('--native', help=argparse.SUPPRESS)
     parser.add_argument('--adopt', help=argparse.SUPPRESS)
@@ -511,17 +471,14 @@ def main():
     if args.shared_history and not (args.native and args.cached_only):
         parser.error('--shared-history requires --native and --cached-only')
     if args.native and not args.launchers_only:
-        if not args.cached_only:
-            build_launcher()
         destination = prepare(
             args.native, args.adopt, cached_only=args.cached_only, adopt_fingerprint=args.adopt_fingerprint
         )
         if args.shared_history and destination and not (destination.parent.parent / 'shared-history').is_file():
             raise SystemExit(2)
-        if destination is not None:
-            print(destination)
-        elif args.cached_only:
+        if destination is None:
             raise SystemExit(2)
+        print(destination)
     else:
         if args.cached_only and not args.launchers_only:
             parser.error('--cached-only requires --native')

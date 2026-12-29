@@ -1,4 +1,6 @@
 //! Rust image preparation and indexed SIXEL slices. No child processes on redraw.
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::{self, FilterType};
 use image::{ImageDecoder, ImageReader, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +21,14 @@ pub struct Metadata {
 
 pub fn valid_cell(cell: CellSize) -> bool {
     cell.into_iter().all(|n| (4..=96).contains(&n))
+}
+
+pub fn cache_key(token: String) -> String {
+    format!("{:x}", Sha256::digest(token))[..16].to_owned()
+}
+
+fn valid_size(width: u32, height: u32) -> bool {
+    (1..=MAX_PIXELS).contains(&(u64::from(width) * u64::from(height)))
 }
 
 pub fn cache_directory() -> PathBuf {
@@ -57,11 +67,7 @@ impl LocalImage {
         if !stat.is_file() || stat.len() > 32_000_000 {
             return None;
         }
-        Some(Self {
-            path,
-            modified: stat.modified().ok()?,
-            len: stat.len(),
-        })
+        Some(Self { path, modified: stat.modified().ok()?, len: stat.len() })
     }
 }
 
@@ -72,7 +78,7 @@ fn read_image(path: &Path) -> Option<RgbImage> {
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+    if !valid_size(width, height) {
         return None;
     }
     let orientation = decoder.orientation().ok()?;
@@ -90,6 +96,18 @@ fn read_image(path: &Path) -> Option<RgbImage> {
     }))
 }
 
+// Transcript images align left. The PDF viewport centers both axes.
+fn pad(image: RgbImage, width: u32, height: u32, center: bool) -> RgbImage {
+    if image.dimensions() == (width, height) {
+        return image;
+    }
+    let x = if center { (width - image.width()) / 2 } else { 0 };
+    let y = (height - image.height()) / 2;
+    let mut canvas = RgbImage::from_pixel(width, height, Rgb([255; 3]));
+    imageops::replace(&mut canvas, &image, x.into(), y.into());
+    canvas
+}
+
 impl Metadata {
     fn publish(&self, directory: &Path) -> Option<()> {
         let mut json = tempfile::NamedTempFile::new_in(directory).ok()?;
@@ -105,36 +123,46 @@ impl Metadata {
         let meta: Self =
             serde_json::from_slice(&std::fs::read(directory.join(key).join("media.json")).ok()?)
                 .ok()?;
-        (meta.key == key
-            && (1..=240).contains(&meta.cols)
-            && (1..=30).contains(&meta.rows)
-            && valid_cell(meta.cell))
-        .then_some(meta)
+        meta.valid_for(key).then_some(meta)
+    }
+
+    pub fn image_path(&self, directory: &Path) -> (PathBuf, bool) {
+        let folder = directory.join(&self.key);
+        let jpeg = folder.join("image.jpg");
+        if jpeg.is_file() {
+            (jpeg, true)
+        } else {
+            (folder.join("image.png"), false)
+        }
+    }
+
+    pub fn valid_for(&self, key: &str) -> bool {
+        self.key == key
+            && (1..=240).contains(&self.cols)
+            && (1..=30).contains(&self.rows)
+            && valid_cell(self.cell)
     }
 }
 
-impl LocalImage {
-    // WezTerm and the PDF painter can use the original JPEG if EXIF needs no rotation.
-    fn direct_dimensions(&self) -> Option<(u32, u32)> {
-        let reader = ImageReader::open(&self.path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?;
-        if reader.format() != Some(image::ImageFormat::Jpeg) {
-            return None;
-        }
-        let mut decoder = reader.into_decoder().ok()?;
-        (decoder.orientation().ok()? == image::metadata::Orientation::NoTransforms)
-            .then(|| decoder.dimensions())
+// WezTerm and the PDF painter can reuse JPEGs without EXIF rotation.
+fn direct_jpeg(path: &Path) -> Option<(u32, u32)> {
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    if reader.format() != Some(image::ImageFormat::Jpeg) {
+        return None;
     }
+    let mut decoder = reader.into_decoder().ok()?;
+    (decoder.orientation().ok()? == image::metadata::Orientation::NoTransforms)
+        .then(|| decoder.dimensions())
+}
 
+impl LocalImage {
     pub fn prepare(&self, cols: u16, cell: CellSize, direct: bool) -> Option<Metadata> {
         if !valid_cell(cell) || !(28..=240).contains(&cols) {
             return None;
         }
         let cache = cache_directory();
         let jpeg = if direct && self.len <= 20_000_000 {
-            self.direct_dimensions()
+            direct_jpeg(&self.path)
         } else {
             None
         };
@@ -143,11 +171,10 @@ impl LocalImage {
         } else {
             ("rust-v1", "image.png")
         };
-        let identity = format!(
+        let key = cache_key(format!(
             "{version}:{:?}:{:?}:{}:{cols}:{cell:?}",
             self.path, self.modified, self.len
-        );
-        let key = format!("{:x}", Sha256::digest(identity.as_bytes()))[..16].to_owned();
+        ));
         let directory = cache.join(&key);
         let output = directory.join(file);
         if let Some(meta) = Metadata::read(&cache, &key)
@@ -163,7 +190,7 @@ impl LocalImage {
             let dimensions = image.dimensions();
             (Some(image), dimensions)
         };
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
+        if !valid_size(w, h) {
             return None;
         }
         let scale = 0.7_f64
@@ -180,22 +207,10 @@ impl LocalImage {
         std::fs::create_dir_all(&directory).ok()?;
         let mut encoded = tempfile::NamedTempFile::new_in(&directory).ok()?;
         if let Some(image) = image {
-            let image = image::imageops::resize(
-                &image,
-                width,
-                height,
-                image::imageops::FilterType::Lanczos3,
-            );
-            let mut canvas = RgbImage::from_pixel(
-                u32::from(meta.cols) * u32::from(cell[0]),
-                u32::from(meta.rows) * u32::from(cell[1]),
-                Rgb([255; 3]),
-            );
-            let y = (canvas.height() - height) / 2;
-            image::imageops::replace(&mut canvas, &image, 0, i64::from(y));
-            canvas
-                .write_to(&mut encoded, image::ImageFormat::Png)
-                .ok()?;
+            let image = imageops::resize(&image, width, height, FilterType::Lanczos3);
+            let [cw, ch] = cell.map(u32::from);
+            let canvas = pad(image, u32::from(meta.cols) * cw, u32::from(meta.rows) * ch, false);
+            canvas.write_to(&mut encoded, image::ImageFormat::Png).ok()?;
         } else {
             std::io::copy(&mut std::fs::File::open(&self.path).ok()?, &mut encoded).ok()?;
         }
@@ -218,17 +233,9 @@ pub struct PdfViewSpec {
 
 /// Cache the page once for terminals that can crop and scale a placed image.
 pub fn prepare_pdf_asset(source: &Path) -> Option<(Metadata, [u32; 2])> {
-    let (format, width, height) = image_info(source)?;
     let stat = source.metadata().ok()?;
-    let key = format!(
-        "{:x}",
-        Sha256::digest(format!(
-            "pdf-asset-v1:{source:?}:{:?}:{}",
-            stat.modified().ok()?,
-            stat.len()
-        ))
-    )[..16]
-        .to_string();
+    let key =
+        cache_key(format!("pdf-asset-v1:{source:?}:{:?}:{}", stat.modified().ok()?, stat.len()));
     let cache = cache_directory();
     let folder = cache.join(&key);
     let path = folder.join("image.jpg");
@@ -238,43 +245,24 @@ pub fn prepare_pdf_asset(source: &Path) -> Option<(Metadata, [u32; 2])> {
     }
     std::fs::create_dir_all(&folder).ok()?;
     let mut jpeg = tempfile::NamedTempFile::new_in(&folder).ok()?;
-    let size = if format == "JPG" || format == "JPEG" {
-        let reader = ImageReader::open(source).ok()?.with_guessed_format().ok()?;
-        let mut decoder = reader.into_decoder().ok()?;
-        if width.max(height) <= 2200
-            && decoder.orientation().ok()? == image::metadata::Orientation::NoTransforms
-        {
-            std::io::copy(&mut std::fs::File::open(source).ok()?, &mut jpeg).ok()?;
-            Some([width, height])
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let size = if let Some(size) = size {
-        size
+    let direct = direct_jpeg(source).filter(|&(w, h)| w.max(h) <= 2200 && valid_size(w, h));
+    let size = if let Some((width, height)) = direct {
+        std::io::copy(&mut std::fs::File::open(source).ok()?, &mut jpeg).ok()?;
+        [width, height]
     } else {
         let image = read_image(source)?;
-        let image = if width.max(height) > 2200 {
+        let image = if image.width().max(image.height()) > 2200 {
             image::DynamicImage::ImageRgb8(image)
-                .resize(2200, 2200, image::imageops::FilterType::Triangle)
+                .resize(2200, 2200, FilterType::Triangle)
                 .into_rgb8()
         } else {
             image
         };
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
-            .encode_image(&image)
-            .ok()?;
+        JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&image).ok()?;
         [image.width(), image.height()]
     };
     jpeg.persist(path).ok()?;
-    let meta = Metadata {
-        key,
-        cols: 1,
-        rows: 1,
-        cell: [8, 16],
-    };
+    let meta = Metadata { key, cols: 1, rows: 1, cell: [8, 16] };
     meta.publish(&folder)?;
     Some((meta, size))
 }
@@ -284,13 +272,8 @@ pub fn image_info(path: &Path) -> Option<(String, u32, u32)> {
     let format = reader.format()?;
     let decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
-    (width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_PIXELS).then(|| {
-        (
-            format.extensions_str()[0].to_ascii_uppercase(),
-            width,
-            height,
-        )
-    })
+    valid_size(width, height)
+        .then(|| (format.extensions_str()[0].to_ascii_uppercase(), width, height))
 }
 
 pub fn prepare_pdf_view(source: &Path, spec: PdfViewSpec) -> Option<Metadata> {
@@ -305,22 +288,15 @@ pub fn prepare_pdf_view(source: &Path, spec: PdfViewSpec) -> Option<Metadata> {
     }
     let width = u32::from(spec.cols) * u32::from(spec.cell[0]);
     let height = u32::from(spec.rows) * u32::from(spec.cell[1]);
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+    if !valid_size(width, height) {
         return None;
     }
     let stat = source.metadata().ok()?;
-    let key = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "pdf-viewport-v1:{source:?}:{:?}:{}:{spec:?}",
-                stat.modified().ok()?,
-                stat.len()
-            )
-            .as_bytes()
-        )
-    )[..16]
-        .to_string();
+    let key = cache_key(format!(
+        "pdf-viewport-v1:{source:?}:{:?}:{}:{spec:?}",
+        stat.modified().ok()?,
+        stat.len()
+    ));
     let cache = cache_directory();
     if let Some(meta) = Metadata::read(&cache, &key) {
         return Some(meta);
@@ -331,51 +307,23 @@ pub fn prepare_pdf_view(source: &Path, spec: PdfViewSpec) -> Option<Metadata> {
         * f64::from(spec.zoom)
         / 100.0;
     // Crop before scaling: even at 400%, allocation stays bounded by the viewport.
-    let crop_width = (f64::from(width) / scale)
-        .ceil()
-        .max(1.0)
-        .min(f64::from(image.width())) as u32;
-    let crop_height = (f64::from(height) / scale)
-        .ceil()
-        .max(1.0)
-        .min(f64::from(image.height())) as u32;
-    let left = (u64::from(image.width() - crop_width) * u64::from(spec.x) / 1000) as u32;
-    let top = (u64::from(image.height() - crop_height) * u64::from(spec.y) / 1000) as u32;
-    let crop = image::imageops::crop_imm(&image, left, top, crop_width, crop_height).to_image();
-    let scaled_width = (f64::from(image.width()) * scale)
-        .round()
-        .max(1.0)
-        .min(f64::from(width)) as u32;
-    let scaled_height = (f64::from(image.height()) * scale)
-        .round()
-        .max(1.0)
-        .min(f64::from(height)) as u32;
-    let scaled = image::imageops::resize(
-        &crop,
-        scaled_width,
-        scaled_height,
-        image::imageops::FilterType::Triangle,
-    );
-    let mut canvas = RgbImage::from_pixel(width, height, Rgb([255; 3]));
-    image::imageops::replace(
-        &mut canvas,
-        &scaled,
-        i64::from((width - scaled_width) / 2),
-        i64::from((height - scaled_height) / 2),
-    );
+    let axis = |source: u32, target: u32, pan: u16| {
+        let crop = (f64::from(target) / scale).ceil().clamp(1., f64::from(source)) as u32;
+        let start = (u64::from(source - crop) * u64::from(pan) / 1000) as u32;
+        let scaled = (f64::from(source) * scale).round().clamp(1., f64::from(target)) as u32;
+        (start, crop, scaled)
+    };
+    let (left, crop_width, scaled_width) = axis(image.width(), width, spec.x);
+    let (top, crop_height, scaled_height) = axis(image.height(), height, spec.y);
+    let crop = imageops::crop_imm(&image, left, top, crop_width, crop_height).to_image();
+    let scaled = imageops::resize(&crop, scaled_width, scaled_height, FilterType::Triangle);
+    let canvas = pad(scaled, width, height, true);
     let directory = cache.join(&key);
     std::fs::create_dir_all(&directory).ok()?;
     let mut jpeg = tempfile::NamedTempFile::new_in(&directory).ok()?;
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
-        .encode_image(&canvas)
-        .ok()?;
+    JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&canvas).ok()?;
     jpeg.persist(directory.join("image.jpg")).ok()?;
-    let meta = Metadata {
-        key,
-        cols: spec.cols,
-        rows: spec.rows,
-        cell: spec.cell,
-    };
+    let meta = Metadata { key, cols: spec.cols, rows: spec.rows, cell: spec.cell };
     meta.publish(&directory)?;
     Some(meta)
 }
@@ -437,7 +385,9 @@ fn indexed(image: &RgbImage) -> (Vec<[u8; 3]>, Vec<u8>) {
     };
     let mut boxes = vec![scored(bins)];
     while boxes.len() < COLORS {
-        let Some((i, _)) = boxes.iter().enumerate()
+        let Some((i, _)) = boxes
+            .iter()
+            .enumerate()
             .filter(|(_, (bins, ..))| bins.len() > 1)
             .max_by_key(|(_, (_, _, score, _))| *score)
         else {
@@ -464,9 +414,7 @@ fn indexed(image: &RgbImage) -> (Vec<[u8; 3]>, Vec<u8>) {
         .iter()
         .map(|(b, _, _, count)| {
             std::array::from_fn(|c| {
-                (b.iter()
-                    .map(|p| u64::from(p.rgb[c]) * u64::from(p.count))
-                    .sum::<u64>()
+                (b.iter().map(|p| u64::from(p.rgb[c]) * u64::from(p.count)).sum::<u64>()
                     / (*count).max(1)) as u8
             })
         })
@@ -477,33 +425,19 @@ fn indexed(image: &RgbImage) -> (Vec<[u8; 3]>, Vec<u8>) {
             .iter()
             .enumerate()
             .min_by_key(|(_, p)| {
-                (0..3)
-                    .map(|c| (i32::from(b.rgb[c]) - i32::from(p[c])).pow(2))
-                    .sum::<i32>()
+                (0..3).map(|c| (i32::from(b.rgb[c]) - i32::from(p[c])).pow(2)).sum::<i32>()
             })
             .map(|(i, _)| i as u8)
             .unwrap_or(0);
     }
-    (
-        palette,
-        image
-            .as_raw()
-            .chunks_exact(3)
-            .map(|rgb| lookup[bucket(rgb)])
-            .collect(),
-    )
+    (palette, image.as_raw().chunks_exact(3).map(|rgb| lookup[bucket(rgb)]).collect())
 }
 
 impl Raster {
     pub fn load(directory: &Path, key: &str, cell: CellSize) -> Option<Self> {
         let meta = Metadata::read(directory, key)?;
-        let jpeg = directory.join(key).join("image.jpg");
-        let direct = jpeg.is_file();
-        let image = read_image(&if direct {
-            jpeg
-        } else {
-            directory.join(key).join("image.png")
-        })?;
+        let (path, direct) = meta.image_path(directory);
+        let image = read_image(&path)?;
         if (!direct
             && (image.width() != u32::from(meta.cols) * u32::from(meta.cell[0])
                 || image.height() != u32::from(meta.rows) * u32::from(meta.cell[1])))
@@ -513,13 +447,13 @@ impl Raster {
         }
         let width = u32::from(meta.cols) * u32::from(cell[0]);
         let height = u32::from(meta.rows) * u32::from(cell[1]);
-        if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        if !valid_size(width, height) {
             return None;
         }
         let image = if image.dimensions() == (width, height) {
             image
         } else {
-            image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
+            imageops::resize(&image, width, height, FilterType::Triangle)
         };
         Some(Self::new(&image, cell))
     }
@@ -554,7 +488,8 @@ impl Raster {
             return None;
         }
         let left = usize::from(left) * usize::from(self.cell[0]);
-        let width = (usize::from(cols) * usize::from(self.cell[0])).min(self.width.checked_sub(left)?);
+        let width =
+            (usize::from(cols) * usize::from(self.cell[0])).min(self.width.checked_sub(left)?);
         if width == 0 {
             return None;
         }
@@ -596,20 +531,16 @@ impl Raster {
                 write!(output, "#{color}").ok()?;
                 let plane = &mut planes[color * width..(color + 1) * width];
                 let end = plane.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
-                let mut x = 0;
-                while x < end {
-                    let value = plane[x];
-                    let mut count = 1;
-                    while x + count < end && plane[x + count] == value {
-                        count += 1;
-                    }
+                for run in plane[..end].chunk_by(|a, b| a == b) {
+                    let value = 63 + run[0];
+                    let count = run.len();
                     if count > 3 {
-                        write!(output, "!{count}").ok()?;
-                        output.push(63 + value);
+                        output.push(b'!');
+                        output.extend_from_slice(itoa::Buffer::new().format(count).as_bytes());
+                        output.push(value);
                     } else {
-                        output.extend(std::iter::repeat_n(63 + value, count));
+                        output.resize(output.len() + count, value);
                     }
-                    x += count;
                 }
                 plane.fill(0);
             }

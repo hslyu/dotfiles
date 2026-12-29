@@ -6,17 +6,18 @@ Update Codex and apply the patch:
 python3 ~/dotfiles/codex/update.py
 # Subsequent updates:
 codex-update
-# Apply local changes without upgrading the npm package:
-codex-update --no-upgrade
+# Apply changes from the working tree without upgrading the npm package
+python3 ~/dotfiles/codex/update.py --no-upgrade
 # Rebuild just the launcher and refresh its support files:
 codex-update --launchers-only
 ```
 
-The updater installs the requested npm release (`--version VERSION` is optional)
-in a temporary prefix. It verifies the patched CLI and runtime before moving
-the tested npm package into place. It restores the previous package if
-activation raises an error. Fresh builds run the focused TUI regression tests.
-An already verified matching release can be reused.
+By default, `codex-update` resolves `@openai/codex@latest` each time it runs.
+The patch targets the current upstream layout. Older revisions may require
+different source edits. Use `--version VERSION` to request a specific release.
+The updater verifies the patched CLI and runtime in a temporary prefix before
+moving the staged npm package into place. If activation fails, the updater restores
+the previous package. An already verified matching release can be reused.
 The [Rust launcher](../launcher) selects the account and checks the local
 runtime. With a matching installed runtime, startup
 and account queries run directly in Rust. The original npm entry point remains
@@ -50,9 +51,7 @@ Missing math dependencies leave the upstream text-math fallback available.
 Restart Codex after an update.
 
 The updater builds the launcher separately with its checked-in Cargo lockfile.
-`--launchers-only` needs Cargo and keeps the active Codex build. To run the
-launcher tests from the repository root, use
-`cargo test --locked --manifest-path codex/launcher/Cargo.toml`.
+`--launchers-only` needs Cargo and keeps the active Codex build.
 
 ## Accounts and saved chats
 
@@ -134,16 +133,11 @@ the working directory remain available. Live processes and launch-only options
 may change. The next prompt can include earlier context under the selected
 login. Its workspace and app permissions apply.
 
-To test with temporary homes and a local provider from the repository root,
-run `python3 codex/test_account_switch.py ~/.cache/codex-inline/active/current ~/.local/share/codex-inline/launcher`.
-Repeat with `--auto`, `--rebalance` and `--draft` to exercise deferred startup,
-quota changes and typing during a probe. Run `python3 codex/test_drop.py ~/.cache/codex-inline/active/current`
-to test [SSH file drops and Ctrl+V](../../bin/README.md#unix-file-drops-over-ssh)
-with a simulated client and no server display.
+For SSH clipboard support, see [file drops and Ctrl+V](../../bin/README.md#unix-file-drops-over-ssh).
 
 ### Side chat model and reasoning
 
-In the patched Codex 0.179.0 and 0.180.0 CLIs, open `/side` with no prompt and type
+In the patched CLI, open `/side` with no prompt and type
 `/model` in the side chat to choose a model and reasoning level before the
 first question. The main conversation and shared defaults keep their settings.
 Side chats support models with Standard access and exclude Persistent mode.
@@ -162,13 +156,6 @@ to select Ultra. Each change applies to the focused conversation.
 A new side chat normally inherits the main conversation's model and effort.
 `/side <question>` sends the question immediately. Changes made afterward
 apply to future turns in that side chat.
-
-Run the isolation test with a private tmux session and a local mock provider
-from the repository root.
-
-```sh
-python3 codex/test_side_reasoning.py ~/.cache/codex-inline/active/codex-0.179.0
-```
 
 ### Shared settings
 
@@ -267,22 +254,7 @@ formulas and images. Idle placement refreshes pause until focus returns.
 Switching tmux windows or panes still clears the old pane's placements.
 The same client can restore them without uploading the pixels again.
 
-To test focus changes on Linux with tmux 3.6a, Python `pexpect` and the math
-dependencies above, run the following from the repository root. The test
-uses a private tmux socket, a temporary Codex home and a simulated WezTerm
-client. Pass the patched CLI binary directly.
-
-```sh
-binary="${XDG_CACHE_HOME:-$HOME/.cache}/codex-inline/active/current"
-python3 codex/test_focus.py "$binary"
-python3 codex/test_side_reasoning.py "$binary"
-```
-
-Run `python3 codex/test_release.py` from the repository root to check the
-build profile, binary lookup, failed updates, cache separation, history imports,
-automatic repair and the sidebar patch. Deployment runs these checks and
-the launcher tests in the release checkout. A full deployment also checks
-the launcher and updater links, the active shared-history runtime and its
+Deployment checks the launcher and updater links, the active shared-history runtime and its
 version against the native CLI. The SSH connection is isolated so the next
 interactive login can use its own configured forwards.
 
@@ -293,10 +265,9 @@ When `~/.local/bin/npm` is the standard symlink to the same prefix's
 `share/codex-inline/npm-codex` and points that symlink to it. The original npm
 CLI stays in place. System npm and existing custom launchers are left alone.
 
-The hook routes `npm install -g @openai/codex`, an explicit version such as
-`npm install -g @openai/codex@0.180.0`, and `npm update -g @openai/codex`
-through the same staging process as `codex-update`. A new version may take
-several minutes to compile and test. Restart Codex when the command completes.
+The hook routes `npm install -g @openai/codex` and `npm update -g @openai/codex`
+through the same staging process as `codex-update`. It honors explicit versions. A new version may take
+several minutes to compile. Restart Codex when the command completes.
 Local installs and unrelated npm commands pass through. For mixed global
 installs or additional npm flags, npm runs first and the hook calls
 `codex-update --no-upgrade` when the managed package changes.
@@ -313,11 +284,13 @@ receives a diagnostic excerpt and can read relevant build sources. Set
 
 The updater accepts up to 16 exact replacements in existing production Rust
 files in the temporary checkout. For patch failures it also accepts changes
-to Rust fragments in the temporary `patch.py`. It compares Python syntax
-trees to restrict those edits to match and replacement strings in `change()`
-and marker strings in `locate()`. It retries the failed step once and requires a
-successful build, a nonempty passing set of focused TUI tests, and a matching
-CLI version. The model's code runs during tests and in the installed CLI.
+to Rust fragments in the temporary `patch.py` and the feature modules listed
+in `manifest.PATCH_SCRIPTS`. It compares each edited script’s Python syntax
+tree to restrict edits to Rust fragments in `patch.change()`, `patch.before()`,
+`patch.after()` and marker strings in `locate()`. The paths and expected match
+counts stay fixed. It retries the failed step once and requires a
+successful release build and a matching CLI version. The model's changes
+run in the installed CLI.
 The release keeps its diagnosis and changes in `repair.json` next to
 `codex-package.json`. The fix stays local to that version and patch snapshot.
 Your dotfiles checkout stays unchanged.
@@ -338,8 +311,7 @@ formula preserves the original tag.
 
 The renderer accepts `\color{blue}` and `\textcolor{red}{...}`. It lightens
 colored accents against dark backgrounds. Selected formulas use a single
-high-contrast foreground and retain their original LaTeX. Run
-`python3 codex/test_render.py` from the repository root to check both views.
+high-contrast foreground and retain their original LaTeX.
 
 The default `gold` preset uses gold text on the WezTerm background.
 Run `CODEX_INLINE_MATH_THEME=terminal codex` to match both colors in
@@ -373,8 +345,8 @@ If the preview cannot fit or TeX fails, the editor still shows the source.
 
 ## Sidebar previews
 
-On Codex versions with file-preview tabs (0.172+), PDF links open rendered pages
-in the sidebar. Install Poppler (`pdfinfo` and `pdftoppm`, provided by
+PDF links open rendered pages in the sidebar. Install Poppler
+(`pdfinfo` and `pdftoppm`, provided by
 `poppler-utils` on Ubuntu) on the host running the CLI. No macOS helper or SSH
 forwarding is needed. PNG, JPEG, GIF and WebP links use the same sidebar viewer.
 Click a file link to open the sidebar. Option-click (Alt-click) runs `ropen`
@@ -406,16 +378,27 @@ build caches stay in `~/.cache/codex-inline`.
 Keep this checkout available after installation.
 
 To deploy the patch to an SSH host, push the desired commit to `origin/main`
-and run `bash ~/dotfiles/codex/deploy-inline.sh SSH_HOST`. The script tests
+and run `bash ~/dotfiles/codex/deploy-inline.sh SSH_HOST`. The script builds
 the launcher in a separate release checkout before installing it against
 the host's existing Codex version. Local edits in `~/dotfiles` stay intact.
 Pass `--launchers-only` before the host name to keep its active patched build.
 
-- `dispatch.rs` reads the Rust syntax tree to locate the document event handler
-  and its offline filter. It preserves the original field bindings and guards.
-  Missing or ambiguous matches stop the build.
-- `patch.py` connects the renderer to Codex Markdown, viewed images, terminal
-  redraw and focus events. Source changes are fingerprinted by the updater.
+## Where to make changes
+
+- `../launcher/src/main.rs` coordinates account and command selection.
+  `args.rs` parses launcher options, `runtime.rs` resolves the executable and
+  `startup.rs` handles selection while the composer is already visible.
+- `patch.py` applies the features in dependency order. Each module in `patches/`
+  sees earlier edits through `patch.current(name)`. Use `before` or `after` to
+  insert code around a unique marker and `change` to replace a fragment.
+  The patcher checks the exact match count (one by default) for each edit
+  before writing any files.
+- `manifest.py` lists the inputs shared by the build cache and temporary checkout.
+  Register new patch modules in `PATCH_SCRIPTS` and import them in
+  `patches/__init__.py`. Add Rust files that map directly to `tui/src` to
+  `TUI_MODULES` with their destination paths.
+- `patches/documents.py` inserts new events before the existing document
+  handler and offline filter. Upstream bindings and guards stay intact.
 - `model_steps.rs` keeps the picker and keyboard shortcuts in the same order.
   Changing the reasoning level within a model reads the current catalog in place.
 - `history.py` streams related table rows and checks destination threads by ID.
@@ -423,16 +406,25 @@ Pass `--launchers-only` before the host name to keep its active patched build.
 - `frame_output.rs` buffers complete loading/reflow frames, including cursor
   and color changes. Intermediate Crossterm flushes do not expose partial text
   updates to tmux. Startup queries and output outside a frame still flush normally.
-- `inline_media.rs`, `inline_kitty.rs`, `inline_raster.rs` implement Rust image
-  preparation, bounded caches, scrolling and tmux cleanup. Concurrent requests
-  for the same layout share a result. Rendering runs outside the cache lock.
+- `inline_diff.rs` protects SIXEL and stationary images from text updates.
+  When a Kitty placement follows the text update, it preserves ordinary line
+  clears so a wide character cannot join adjacent image cells.
+- `inline_media.rs` manages layout and preparation. `inline_media/terminal.rs`
+  tracks terminal geometry and focus. `inline_media/paint.rs` orders text and
+  image writes and manages the raster and packet caches. `inline_kitty.rs`
+  handles client placements and `inline_raster.rs` decodes images. Concurrent requests
+  for the same layout share a result. Rendering runs outside the layout lock.
+  Layouts, rasters and SIXEL packets have independent byte limits and use the
+  workspace LRU cache. The sidebar keeps the 32 most recently used views.
   WezTerm uploads an image once and reuses placements and crops. Eligible
   JPEGs keep their original bytes.
   When a new WezTerm client attaches to tmux, the foreground pane checks
   graphics support once and uploads the visible images to that client.
   Scrolling moves existing formula placements without clearing them first.
   Other clients use native SIXEL. All tmux queries have null stdin and timeouts.
-- `render.py` prepares display math.
+- `render.py` prepares missing formulas. The Rust renderer uses the same
+  cache keys and checks both regular and selected images before reusing them.
+  On a cache hit, resizing a pane or resuming a chat can skip Python and TeX.
 - `sidebar_pdf.rs` renders PDF pages with Poppler and uses the existing inline
   image painter for WezTerm over SSH/tmux.
 

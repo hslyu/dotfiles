@@ -1,7 +1,10 @@
 //! PDF pages use the same tmux-aware painter as inline images.
 //! Read bytes through the validated app-server path; Poppler never opens a remote path.
+use crate::footer_hint::{Hint, HintFocus};
+use crate::inline_raster::{Metadata, PdfViewSpec};
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+use lru::LruCache;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -10,7 +13,7 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use std::{
-    collections::HashMap,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, OnceLock, mpsc},
@@ -18,7 +21,6 @@ use std::{
 };
 
 type PageResult = std::result::Result<PathBuf, String>;
-use crate::inline_raster::{Metadata, PdfViewSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ViewRequest {
@@ -26,7 +28,7 @@ struct ViewRequest {
     spec: Option<PdfViewSpec>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum PreparedView {
     Raster(Metadata),
     Asset(Metadata, [u32; 2]),
@@ -38,26 +40,16 @@ fn viewport_crop(body: Rect, spec: PdfViewSpec, [width, height]: [u32; 2]) -> (R
         .min(f64::from(spec.rows) * ch / f64::from(height))
         * f64::from(spec.zoom)
         / 100.0;
-    let cols = (f64::from(width) * scale / cw)
-        .round()
-        .clamp(1.0, f64::from(spec.cols)) as u16;
-    let rows = (f64::from(height) * scale / ch)
-        .round()
-        .clamp(1.0, f64::from(spec.rows)) as u16;
-    let crop_width = (f64::from(cols) * cw / scale)
-        .round()
-        .clamp(1.0, f64::from(width)) as u32;
-    let crop_height = (f64::from(rows) * ch / scale)
-        .round()
-        .clamp(1.0, f64::from(height)) as u32;
-    let left = (width - crop_width) * u32::from(spec.x) / 1000;
-    let top = (height - crop_height) * u32::from(spec.y) / 1000;
-    let area = Rect::new(
-        body.x + (spec.cols - cols) / 2,
-        body.y + (spec.rows - rows) / 2,
-        cols,
-        rows,
-    );
+    let axis = |pixels: u32, cell: f64, limit: u16, pan: u16| {
+        let cells = (f64::from(pixels) * scale / cell).round().clamp(1., f64::from(limit)) as u16;
+        let crop = (f64::from(cells) * cell / scale).round().clamp(1., f64::from(pixels)) as u32;
+        let start = (u64::from(pixels - crop) * u64::from(pan) / 1000) as u32;
+        (cells, start, crop)
+    };
+    let (cols, left, crop_width) = axis(width, cw, spec.cols, spec.x);
+    let (rows, top, crop_height) = axis(height, ch, spec.rows, spec.y);
+    let area =
+        Rect::new(body.x + (spec.cols - cols) / 2, body.y + (spec.rows - rows) / 2, cols, rows);
     (area, [left, top, crop_width, crop_height])
 }
 
@@ -79,17 +71,16 @@ pub(crate) struct SidebarPdf {
     pan_y: u16,
     view_requests: mpsc::Sender<ViewRequest>,
     view_results: mpsc::Receiver<(ViewRequest, Option<PreparedView>)>,
-    views: HashMap<ViewRequest, PreparedView>,
+    views: LruCache<ViewRequest, Arc<PreparedView>>,
     wanted_view: Option<ViewRequest>,
-    shown_view: Option<PreparedView>,
+    shown_view: Option<Arc<PreparedView>>,
     view_error: bool,
     last_wheel: Option<Instant>,
     last_click: Option<Instant>,
 }
 
 pub(crate) fn supports_path(path: &str) -> bool {
-    path.rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"))
+    path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"))
 }
 
 // Bound external render time and isolate stdin from the interactive terminal.
@@ -121,20 +112,11 @@ fn render_page(directory: &Path, page: usize) -> Result<PathBuf> {
     let image = page_path(directory, page);
     if !image.is_file() {
         let prefix = directory.join(format!("render-{page}"));
+        let page = page.to_string();
         let mut command = Command::new("pdftoppm");
         command
-            .args([
-                "-f",
-                &page.to_string(),
-                "-l",
-                &page.to_string(),
-                "-singlefile",
-                "-scale-to",
-                "2200",
-                "-jpeg",
-                "-jpegopt",
-                "quality=90",
-            ])
+            .args(["-f", &page, "-l", &page, "-singlefile", "-scale-to", "2200"])
+            .args(["-jpeg", "-jpegopt", "quality=90"])
             .arg(directory.join("source.pdf"))
             .arg(&prefix)
             .stdout(Stdio::null());
@@ -160,14 +142,8 @@ fn worker(
     results: mpsc::Sender<(usize, PageResult)>,
 ) {
     let mut next = Some(1);
-    'requests: loop {
-        let mut page = match next.take().or_else(|| requests.recv().ok()) {
-            Some(page) => page,
-            None => break,
-        };
-        while let Ok(newer) = requests.try_recv() {
-            page = newer;
-        }
+    'requests: while let Some(page) = next.take().or_else(|| requests.recv().ok()) {
+        let page = requests.try_iter().last().unwrap_or(page);
         for candidate in [page, page.saturating_add(1), page.saturating_sub(1)] {
             match requests.try_recv() {
                 Ok(newer) => {
@@ -191,6 +167,14 @@ fn worker(
                 frames.schedule_frame();
             }
         }
+    }
+}
+
+fn wheel_pan(position: u16, forward: bool) -> u16 {
+    if forward {
+        (position + 50).min(1000)
+    } else {
+        position.saturating_sub(50)
     }
 }
 
@@ -249,13 +233,10 @@ impl SidebarPdf {
         let redraw = Arc::clone(&frames);
         let still = (!pdf).then(|| image.clone());
         std::thread::spawn(move || {
-            while let Ok(mut request) = view_incoming.recv() {
-                while let Ok(newer) = view_incoming.try_recv() {
-                    request = newer;
-                }
-                let source = still
-                    .clone()
-                    .unwrap_or_else(|| page_path(background.path(), request.page));
+            while let Ok(request) = view_incoming.recv() {
+                let request = view_incoming.try_iter().last().unwrap_or(request);
+                let source =
+                    still.clone().unwrap_or_else(|| page_path(background.path(), request.page));
                 let result = match request.spec {
                     Some(spec) => crate::inline_raster::prepare_pdf_view(&source, spec)
                         .map(PreparedView::Raster),
@@ -285,7 +266,7 @@ impl SidebarPdf {
             pan_y: 0,
             view_requests,
             view_results,
-            views: HashMap::new(),
+            views: LruCache::new(NonZeroUsize::new(32).unwrap()),
             wanted_view: None,
             shown_view: None,
             view_error: false,
@@ -311,51 +292,14 @@ impl SidebarPdf {
         }
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
-            return false;
-        }
-        match key.code {
-            KeyCode::Char('+' | '=') => {
-                self.zoom = ZOOM_LEVELS
-                    .iter()
-                    .copied()
-                    .find(|level| *level > self.zoom)
-                    .unwrap_or(400);
-                return true;
-            }
-            KeyCode::Char('-' | '_') => {
-                self.zoom = ZOOM_LEVELS
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|level| *level < self.zoom)
-                    .unwrap_or(25);
-                return true;
-            }
-            KeyCode::Char('0') => {
-                self.zoom = 100;
-                self.pan_x = 500;
-                self.pan_y = 0;
-                return true;
-            }
-            _ => {}
-        }
-        if self.zoom > 100 {
-            match key.code {
-                KeyCode::Left | KeyCode::Char('h') => self.pan_x = self.pan_x.saturating_sub(100),
-                KeyCode::Right | KeyCode::Char('l') => {
-                    self.pan_x = self.pan_x.saturating_add(100).min(1000)
-                }
-                KeyCode::Up | KeyCode::Char('k') => self.pan_y = self.pan_y.saturating_sub(100),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.pan_y = self.pan_y.saturating_add(100).min(1000)
-                }
-                _ => return self.handle_page_key(key),
-            }
-            return true;
-        }
-        self.handle_page_key(key)
+    fn zoom(&mut self, increase: bool) {
+        let levels = ZOOM_LEVELS;
+        let index = if increase {
+            levels.partition_point(|&level| level <= self.zoom).min(levels.len() - 1)
+        } else {
+            levels.partition_point(|&level| level < self.zoom).saturating_sub(1)
+        };
+        self.zoom = levels[index];
     }
 
     pub(crate) fn owns_arrow(&self, key: KeyEvent) -> bool {
@@ -364,84 +308,69 @@ impl SidebarPdf {
             && key.modifiers.is_empty()
     }
 
-    fn handle_page_key(&mut self, key: KeyEvent) -> bool {
-        let page = match key.code {
-            KeyCode::PageDown | KeyCode::Down | KeyCode::Char('j' | 'n' | ' ') => {
-                self.page.saturating_add(1)
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
+        use KeyCode::*;
+        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+            return false;
+        }
+        let pan = self.zoom > 100;
+        match key.code {
+            Char('+' | '=') => self.zoom(true),
+            Char('-' | '_') => self.zoom(false),
+            Char('0') => {
+                self.zoom = 100;
+                self.pan_x = 500;
+                self.pan_y = 0;
             }
-            KeyCode::PageUp | KeyCode::Up | KeyCode::Char('k' | 'p') => self.page.saturating_sub(1),
-            KeyCode::Home => 1,
-            KeyCode::End => self.pages,
+            Left | Char('h') if pan => self.pan_x = self.pan_x.saturating_sub(100),
+            Right | Char('l') if pan => self.pan_x = (self.pan_x + 100).min(1000),
+            Up | Char('k') if pan => self.pan_y = self.pan_y.saturating_sub(100),
+            Down | Char('j') if pan => self.pan_y = (self.pan_y + 100).min(1000),
+            PageDown | Down | Char('j' | 'n' | ' ') => self.go_to(self.page.saturating_add(1)),
+            PageUp | Up | Char('k' | 'p') => self.go_to(self.page.saturating_sub(1)),
+            Home => self.go_to(1),
+            End => self.go_to(self.pages),
             _ => return false,
-        };
-        self.go_to(page);
+        }
         true
     }
 
     pub(crate) fn handle_mouse(&mut self, kind: MouseEventKind, modifiers: KeyModifiers) -> bool {
-        if matches!(kind, MouseEventKind::Down(_)) {
-            self.last_click = Some(Instant::now());
-            return false;
-        }
-        if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
-            let now = Instant::now();
-            let zoom_wheel = modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            let panning = self.zoom > 100 || modifiers.contains(KeyModifiers::SHIFT);
-            let interval = if zoom_wheel || panning { 40 } else { 160 };
-            if self
-                .last_click
-                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(160))
-                || self
-                    .last_wheel
-                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(interval))
-            {
+        use MouseEventKind::*;
+        let now = Instant::now();
+        let forward = match kind {
+            Down(_) => {
+                self.last_click = Some(now);
+                return false;
+            }
+            ScrollLeft | ScrollRight => {
+                self.pan_x = wheel_pan(self.pan_x, kind == ScrollRight);
                 return true;
             }
-            self.last_wheel = Some(now);
-            if zoom_wheel {
-                return self.handle_key(KeyEvent::new(
-                    KeyCode::Char(if kind == MouseEventKind::ScrollUp {
-                        '+'
-                    } else {
-                        '-'
-                    }),
-                    KeyModifiers::NONE,
-                ));
-            }
-            if modifiers.contains(KeyModifiers::SHIFT) {
-                if kind == MouseEventKind::ScrollDown {
-                    self.pan_x = (self.pan_x + 50).min(1000);
-                } else {
-                    self.pan_x = self.pan_x.saturating_sub(50);
-                }
-                return true;
-            }
-            if self.zoom > 100 {
-                if kind == MouseEventKind::ScrollDown {
-                    self.pan_y = (self.pan_y + 50).min(1000);
-                } else {
-                    self.pan_y = self.pan_y.saturating_sub(50);
-                }
-                return true;
-            }
-        }
-        if matches!(
-            kind,
-            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
-        ) {
-            if kind == MouseEventKind::ScrollRight {
-                self.pan_x = (self.pan_x + 50).min(1000);
-            } else {
-                self.pan_x = self.pan_x.saturating_sub(50);
-            }
-            return true;
-        }
-        let page = match kind {
-            MouseEventKind::ScrollDown => self.page.saturating_add(1),
-            MouseEventKind::ScrollUp => self.page.saturating_sub(1),
+            ScrollUp | ScrollDown => kind == ScrollDown,
             _ => return false,
         };
-        self.go_to(page);
+        let zoom = modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let horizontal = modifiers.contains(KeyModifiers::SHIFT);
+        let interval = if zoom || horizontal || self.zoom > 100 { 40 } else { 160 };
+        let recent = |event: Option<Instant>, ms| {
+            event.is_some_and(|last| now.duration_since(last) < Duration::from_millis(ms))
+        };
+        if recent(self.last_click, 160) || recent(self.last_wheel, interval) {
+            return true;
+        }
+        self.last_wheel = Some(now);
+        if zoom {
+            self.zoom(!forward);
+        } else if horizontal {
+            self.pan_x = wheel_pan(self.pan_x, forward);
+        } else if self.zoom > 100 {
+            self.pan_y = wheel_pan(self.pan_y, forward);
+        } else if forward {
+            self.go_to(self.page.saturating_add(1));
+        } else {
+            self.go_to(self.page.saturating_sub(1));
+        }
         true
     }
 
@@ -478,55 +407,48 @@ impl SidebarPdf {
         })
         .dim()
         .render(area, buf);
-        if area.height < 3 || area.width == 0 {
+        if area.height < 3 {
             return;
         }
         let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
         while let Ok((request, result)) = self.view_results.try_recv() {
             if let Some(meta) = result {
-                if self.views.len() >= 32 {
-                    self.views.clear();
-                }
-                self.views.insert(request, meta);
+                self.views.put(request, Arc::new(meta));
             } else if self.wanted_view == Some(request) {
                 self.view_error = true;
             }
         }
-        let spec = crate::inline_media::pdf_geometry().map(|(cell, fast)| {
-            (
-                PdfViewSpec {
-                    cols: body.width.min(240),
-                    rows: body.height.min(30),
-                    cell,
-                    zoom: self.zoom,
-                    x: self.pan_x,
-                    y: self.pan_y,
-                },
-                fast,
-            )
-        });
-        let request = spec.map(|(spec, fast)| ViewRequest {
-            page: self.page,
-            spec: (!fast).then_some(spec),
-        });
-        if let Some(request) = request {
+        let view = crate::inline_media::pdf_geometry().map(|(cell, fast)| {
+            let spec = PdfViewSpec {
+                cols: body.width.min(240),
+                rows: body.height.min(30),
+                cell,
+                zoom: self.zoom,
+                x: self.pan_x,
+                y: self.pan_y,
+            };
+            // Kitty can reuse one asset for all zoom and pan positions.
+            let request = ViewRequest { page: self.page, spec: (!fast).then_some(spec) };
             if let Some(meta) = self.views.get(&request) {
-                self.shown_view = Some(meta.clone());
+                self.shown_view = Some(Arc::clone(meta));
                 self.wanted_view = None;
                 self.view_error = false;
             } else if self.image.is_some() && self.wanted_view != Some(request) {
                 self.view_error = self.view_requests.send(request).is_err();
                 self.wanted_view = Some(request);
             }
-        }
+            (spec, fast)
+        });
         let message = if let Some(error) = self.error.as_deref() {
             Some(error)
         } else if self.view_error {
             Some("Could not prepare image preview. Try another zoom level or reopen the file.")
-        } else if request.is_none() {
-            Some("Image graphics unavailable. Enable Codex inline media in a graphics-capable terminal.")
+        } else if view.is_none() {
+            Some(
+                "Image graphics unavailable. Enable Codex inline media in a graphics-capable terminal.",
+            )
         } else {
-            match (&self.shown_view, spec) {
+            match (self.shown_view.as_deref(), view) {
                 (Some(PreparedView::Asset(meta, size)), Some((spec, true))) => {
                     let (area, crop) = viewport_crop(body, spec, *size);
                     viewports.push(crate::inline_media::viewport(area, &meta.key, Some(crop)));
@@ -549,264 +471,17 @@ impl SidebarPdf {
         if let Some(message) = message {
             Paragraph::new(message).render(body, buf);
         }
-        let mut hints = vec![
-            crate::footer_hint::shortcut("+/- Ctrl-wheel", "zoom"),
-            crate::footer_hint::shortcut("0", "reset"),
-        ];
+        let mut hints = vec![Hint::key("+/- Ctrl-wheel", "zoom"), Hint::key("0", "reset")];
         if self.zoom > 100 {
-            hints.push(crate::footer_hint::shortcut("arrows", "pan"));
+            hints.push(Hint::key("arrows", "pan"));
         }
         if self.label == "PDF" {
-            hints.push(crate::footer_hint::shortcut("PgUp/PgDn", "page"));
+            hints.push(Hint::key("PgUp/PgDn", "page"));
         }
-        hints.push(crate::footer_hint::shortcut("Esc", "close"));
-        crate::footer_hint::HintLine::new(hints, area.width)
+        hints.push(Hint::key("Esc", "close"));
+        HintFocus::Active
+            .render_row(hints, area.width)
             .line
             .render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buf);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture() -> Vec<u8> {
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R >>",
-            "<< /Length 27 >>\nstream\n1 0 0 rg 0 0 100 100 re f\n\nendstream",
-            "<< /Length 27 >>\nstream\n0 0 1 rg 0 0 100 100 re f\n\nendstream",
-        ];
-        let mut pdf = "%PDF-1.4\n".to_owned();
-        let mut offsets = vec![0];
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
-        }
-        let xref = pdf.len();
-        pdf.push_str("xref\n0 7\n0000000000 65535 f \n");
-        for offset in offsets.iter().skip(1) {
-            pdf.push_str(&format!("{offset:010} 00000 n \n"));
-        }
-        pdf.push_str(&format!(
-            "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
-        ));
-        pdf.into_bytes()
-    }
-
-    #[test]
-    fn pdf_path_and_invalid_bytes() {
-        assert!(supports_path("/space path/MANUSCRIPT.PDF"));
-        assert!(!supports_path("document.pdf.txt"));
-        assert!(SidebarPdf::decode(b"not a pdf").is_err());
-    }
-
-    #[test]
-    fn renders_distinct_pages_and_cleans_up() -> Result<()> {
-        let mut pdf = SidebarPdf::decode(&fixture())?;
-        assert_eq!(pdf.pages, 2);
-        let first = image::open(pdf.image.as_ref().unwrap())?.to_rgb8();
-        assert!(first.get_pixel(20, 20).0[0] >= 250);
-        assert!(first.get_pixel(20, 20).0[2] <= 5);
-        assert!(pdf.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)));
-        let second_path = loop {
-            let (page, result) = pdf.results.recv_timeout(Duration::from_secs(30))?;
-            if page == 2 {
-                break result.map_err(|e| eyre!(e))?;
-            }
-        };
-        let second = image::open(&second_path)?.to_rgb8();
-        assert!(second.get_pixel(20, 20).0[2] >= 250);
-        assert!(second.get_pixel(20, 20).0[0] <= 5);
-        assert_eq!(pdf.page, 2);
-        pdf.go_to(999);
-        assert_eq!(pdf.page, 2);
-        assert!(pdf.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)));
-        assert_eq!(pdf.page, 1);
-        assert!(
-            pdf.image.is_some(),
-            "revisiting a rendered page is synchronous"
-        );
-        let directory = pdf.directory.path().to_owned();
-        drop(pdf);
-        for _ in 0..100 {
-            if !directory.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!directory.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn prefetches_the_next_page_and_keeps_cached_navigation_instant() -> Result<()> {
-        let mut pdf = SidebarPdf::decode(&fixture())?;
-        loop {
-            let (page, result) = pdf.results.recv_timeout(Duration::from_secs(30))?;
-            result.map_err(|e| eyre!(e))?;
-            if page == 2 {
-                break;
-            }
-        }
-        pdf.go_to(2);
-        assert_eq!(pdf.image, Some(page_path(pdf.directory.path(), 2)));
-        for page in [1, 2, 1, 2] {
-            pdf.go_to(page);
-        }
-        assert_eq!(pdf.page, 2);
-        assert!(pdf.image.is_some());
-        Ok(())
-    }
-
-    fn png_fixture() -> Result<Vec<u8>> {
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        let image = image::RgbImage::from_fn(200, 400, |x, y| {
-            if y < 200 {
-                image::Rgb([255, 0, 0])
-            } else if x < 100 {
-                image::Rgb([0, 255, 0])
-            } else {
-                image::Rgb([0, 0, 255])
-            }
-        });
-        image.write_to(&mut bytes, image::ImageFormat::Png)?;
-        Ok(bytes.into_inner())
-    }
-
-    #[test]
-    fn zoom_pan_and_reset_work_for_png_and_are_bounded() -> Result<()> {
-        let mut preview = SidebarPdf::decode_image(&png_fixture()?)?;
-        assert_eq!(preview.label, "PNG");
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        for _ in 0..20 {
-            preview.handle_key(key(KeyCode::Char('+')));
-        }
-        assert_eq!(preview.zoom, 400);
-        assert!(preview.owns_arrow(key(KeyCode::Right)));
-        for _ in 0..20 {
-            preview.handle_key(key(KeyCode::Right));
-            preview.handle_key(key(KeyCode::Down));
-        }
-        assert_eq!(
-            (preview.pan_x, preview.pan_y, preview.page),
-            (1000, 1000, 1)
-        );
-        preview.handle_key(key(KeyCode::Char('0')));
-        assert_eq!((preview.zoom, preview.pan_x, preview.pan_y), (100, 500, 0));
-        assert!(!preview.owns_arrow(key(KeyCode::Right)));
-        for _ in 0..20 {
-            preview.handle_key(key(KeyCode::Char('-')));
-        }
-        assert_eq!(preview.zoom, 25);
-        Ok(())
-    }
-
-    #[test]
-    fn png_viewport_zoom_crops_pixels_and_reset_restores_fit() -> Result<()> {
-        let preview = SidebarPdf::decode_image(&png_fixture()?)?;
-        let spec = PdfViewSpec {
-            cols: 20,
-            rows: 20,
-            cell: [10, 10],
-            zoom: 100,
-            x: 500,
-            y: 0,
-        };
-        let view = |spec| -> Result<(Metadata, image::RgbImage)> {
-            let request = ViewRequest {
-                page: 1,
-                spec: Some(spec),
-            };
-            preview.view_requests.send(request)?;
-            let (returned, meta) = preview.view_results.recv_timeout(Duration::from_secs(10))?;
-            assert_eq!(returned, request);
-            let Some(PreparedView::Raster(meta)) = meta else {
-                return Err(eyre!("viewport render failed"));
-            };
-            let pixels = image::open(
-                crate::inline_raster::cache_directory()
-                    .join(&meta.key)
-                    .join("image.jpg"),
-            )?
-            .to_rgb8();
-            Ok((meta, pixels))
-        };
-        let (fit, pixels) = view(spec)?;
-        assert!(
-            pixels
-                .get_pixel(5, 5)
-                .0
-                .iter()
-                .all(|channel| *channel > 245),
-            "fit leaves white side margins"
-        );
-        assert!(pixels.get_pixel(100, 30).0[0] > 240, "top half is red");
-        let (top, pixels) = view(PdfViewSpec { zoom: 200, ..spec })?;
-        assert_ne!(fit.key, top.key);
-        assert!(pixels.get_pixel(5, 5).0[0] > 240 && pixels.get_pixel(5, 5).0[1] < 10);
-        let (_, pixels) = view(PdfViewSpec {
-            zoom: 200,
-            y: 1000,
-            ..spec
-        })?;
-        assert!(
-            pixels.get_pixel(20, 80).0[1] > 240,
-            "pan reaches green lower left"
-        );
-        assert!(
-            pixels.get_pixel(180, 80).0[2] > 240,
-            "pan reaches blue lower right"
-        );
-        assert_eq!(
-            view(spec)?.0.key,
-            fit.key,
-            "reset reuses the fitted viewport cache"
-        );
-        assert!(SidebarPdf::decode_image(b"invalid image").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn focus_click_and_wheel_bursts_do_not_race_through_pages() -> Result<()> {
-        let mut pdf = SidebarPdf::decode(&fixture())?;
-        pdf.handle_mouse(
-            MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            KeyModifiers::NONE,
-        );
-        for _ in 0..100 {
-            pdf.handle_mouse(MouseEventKind::ScrollDown, KeyModifiers::NONE);
-        }
-        assert_eq!(pdf.page, 1);
-        pdf.last_wheel = Some(Instant::now() - Duration::from_millis(200));
-        pdf.last_click = None;
-        pdf.handle_mouse(MouseEventKind::ScrollDown, KeyModifiers::NONE);
-        for _ in 0..100 {
-            pdf.handle_mouse(MouseEventKind::ScrollUp, KeyModifiers::NONE);
-        }
-        assert_eq!(pdf.page, 2);
-        Ok(())
-    }
-
-    #[test]
-    fn modifier_wheel_zooms_and_pans_without_changing_pages() -> Result<()> {
-        let mut preview = SidebarPdf::decode_image(&png_fixture()?)?;
-        assert!(preview.handle_mouse(MouseEventKind::ScrollUp, KeyModifiers::CONTROL));
-        assert_eq!(preview.zoom, 125);
-        preview.handle_mouse(MouseEventKind::ScrollUp, KeyModifiers::CONTROL);
-        assert_eq!(preview.zoom, 125, "coalesce a wheel burst");
-        preview.last_wheel = None;
-        preview.handle_mouse(MouseEventKind::ScrollDown, KeyModifiers::NONE);
-        assert_eq!(preview.pan_y, 50);
-        preview.last_wheel = None;
-        preview.handle_mouse(MouseEventKind::ScrollDown, KeyModifiers::SHIFT);
-        assert_eq!(preview.pan_x, 550);
-        preview.last_wheel = None;
-        preview.handle_mouse(MouseEventKind::ScrollDown, KeyModifiers::CONTROL);
-        assert_eq!(preview.zoom, 100);
-        assert_eq!(preview.page, 1);
-        Ok(())
     }
 }

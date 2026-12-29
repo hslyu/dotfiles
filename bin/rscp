@@ -44,18 +44,28 @@ def quote_remote_path(path):
 
 
 # Run on the desktop through the same reverse tunnel as a file drop. Send
-# only PNG bytes on stdout, with no shell interpolation or client temp file.
-CLIPBOARD_PNG = r"""
+# PNG bytes or an explicitly tagged list of local file URIs, with no shell interpolation or client temp file.
+CLIPBOARD_SCRIPT = r"""
 if [ "$(uname -s)" = Darwin ]; then
     exec /usr/bin/osascript -l JavaScript <<'JXA'
 ObjC.import('AppKit')
 const board = $.NSPasteboard.generalPasteboard
-let data = board.dataForType($.NSPasteboardTypePNG)
-if (data.isNil()) {
-    const tiff = board.dataForType($.NSPasteboardTypeTIFF)
-    if (!tiff.isNil()) data = $.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}))
+const items = board.pasteboardItems
+let files = []
+for (let i = 0; i < items.count; ++i) {
+    const url = items.objectAtIndex(i).stringForType($.NSPasteboardTypeFileURL)
+    if (!url.isNil()) files.push(ObjC.unwrap(url))
 }
-if (!data.isNil()) $.NSFileHandle.fileHandleWithStandardOutput.writeData(data)
+if (files.length) {
+    $.NSFileHandle.fileHandleWithStandardOutput.writeData($('rdrop-uri:' + files.join('\n')).dataUsingEncoding($.NSUTF8StringEncoding))
+} else {
+    let data = board.dataForType($.NSPasteboardTypePNG)
+    if (data.isNil()) {
+        const tiff = board.dataForType($.NSPasteboardTypeTIFF)
+        if (!tiff.isNil()) data = $.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}))
+    }
+    if (!data.isNil()) $.NSFileHandle.fileHandleWithStandardOutput.writeData(data)
+}
 JXA
 fi
 
@@ -73,13 +83,30 @@ fi
 if [ -z "$WAYLAND_DISPLAY" ] && [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
     export WAYLAND_DISPLAY=wayland-0
 fi
+# Only request a file list when the desktop explicitly advertises one.
+# Never interpret plain clipboard text as a filename.
+types=
 if [ -n "$WAYLAND_DISPLAY" ]; then
-    if command -v wl-paste >/dev/null; then
-        wl-paste --no-newline --type image/png && exit 0
-    fi
     export GDK_BACKEND=wayland
+    if command -v wl-paste >/dev/null; then
+        types=$(wl-paste --list-types)
+        read_type() { wl-paste --no-newline --type "$1"; }
+    fi
 elif command -v xclip >/dev/null; then
-    exec xclip -selection clipboard -out -target image/png
+    read_type() { xclip -selection clipboard -out -target "$1"; }
+    types=$(read_type TARGETS)
+fi
+if [ -n "$types" ]; then
+    if printf '%s\n' "$types" | grep -Fxq text/uri-list; then
+        printf 'rdrop-uri:'
+        read_type text/uri-list
+        exit $?
+    elif printf '%s\n' "$types" | grep -Fxq x-special/gnome-copied-files; then
+        printf 'rdrop-uri:'
+        read_type x-special/gnome-copied-files | sed '1{/^copy$/d;/^cut$/d;}'
+        exit $?
+    fi
+    read_type image/png && exit 0
 fi
 
 # GNOME Wayland hands the selection to focused clients. Request focus
@@ -96,7 +123,7 @@ if not Gtk.init_check()[0]:
 clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
 window = None
 if Gdk.Display.get_default().get_name().startswith('wayland'):
-    window = Gtk.Window(title='Paste screenshot')
+    window = Gtk.Window(title='Paste from clipboard')
     window.set_decorated(False)
     window.set_default_size(1, 1)
     def ready():
@@ -108,13 +135,25 @@ if Gdk.Display.get_default().get_name().startswith('wayland'):
     GLib.timeout_add(1500, Gtk.main_quit)
     window.present()
     Gtk.main()
-png = Gdk.Atom.intern('image/png', False)
-data = clipboard.wait_for_contents(png)
-if data and data.get_length() > 0:
-    raw = data.get_data()
+uris = clipboard.wait_for_uris()
+if not uris:
+    copied = Gdk.Atom.intern('x-special/gnome-copied-files', False)
+    if clipboard.wait_is_target_available(copied):
+        data = clipboard.wait_for_contents(copied)
+        if data and data.get_length() > 0:
+            lines = data.get_data().decode().splitlines()
+            if lines and lines[0] in ('copy', 'cut'):
+                uris = lines[1:]
+if uris:
+    raw = b'rdrop-uri:' + '\n'.join(uris).encode()
 else:
-    image = clipboard.wait_for_image()
-    raw = image.save_to_bufferv('png', [], [])[1] if image else b''
+    png = Gdk.Atom.intern('image/png', False)
+    data = clipboard.wait_for_contents(png)
+    if data and data.get_length() > 0:
+        raw = data.get_data()
+    else:
+        image = clipboard.wait_for_image()
+        raw = image.save_to_bufferv('png', [], [])[1] if image else b''
 if window is not None:
     window.destroy()
     Gdk.Display.get_default().flush()
@@ -123,13 +162,13 @@ PY
 """
 
 
-def clipboard_png(ropen):
+def read_clipboard(ropen):
     with ropen['tunnel']() as (port, identity):
         command = ropen['transfer_command'](port, identity)
         target = command.pop()
         return subprocess.run(
             [*command, '-oBatchMode=yes', '-T', target, 'sh -s'],
-            input=CLIPBOARD_PNG.encode(), timeout=15).returncode
+            input=CLIPBOARD_SCRIPT.encode(), timeout=15).returncode
 
 
 def main():
@@ -139,8 +178,8 @@ def main():
     signal.signal(signal.SIGHUP, interrupted)
 
     ropen = runpy.run_path(str(Path(__file__).resolve().with_name('ropen')))
-    if sys.argv[1:] == ['--clipboard-png']:
-        return clipboard_png(ropen)
+    if sys.argv[1:] in (['--clipboard-png'], ['--clipboard']):
+        return read_clipboard(ropen)
     # rdrop runs in a new private staging directory. Names are data on stdin,
     # never interpolated into an SSH command or expanded by a remote shell.
     if sys.argv[1:2] == ['--drop-batch']:

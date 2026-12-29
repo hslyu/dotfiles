@@ -10,7 +10,7 @@ On macOS, previews live in `~/Library/Caches/ropen`; on Linux they use
 `${XDG_CACHE_HOME:-~/.cache}/ropen`. Each source host and absolute file path gets
 its own directory, so two projects' `main.pdf` files do not overwrite each other.
 Reopening the same source replaces its cached copy atomically. Cache entries
-unused for seven days are removed the next time `ropen` opens a file.
+unused for 24 hours are removed the next time `ropen` opens a file.
 These are disposable local copies: edits in the opened app are not uploaded to
 the server, and reopening replaces local changes. Existing Downloads are kept.
 
@@ -183,13 +183,18 @@ A private staging directory and hard links keep incomplete files out of
 the destination listing. The destination filesystem needs hard link support. Conflicts use
 `name (2).ext`, `name (3).ext` and so on. Source files stay on the client.
 
-### Paste a screenshot in Codex
+### Paste one file or a screenshot in Codex
 
-Copy a screenshot on the client, focus the SSH Codex composer and press
-**Ctrl+V**. The patched Linux CLI reads the client clipboard on demand
-through the same reverse SSH tunnel. No server display or X11 forwarding
-is needed. The client sends PNG bytes directly without creating a file.
-Use the terminal's normal paste shortcut for text.
+Copy a single regular file in the client file manager or Finder, then press
+**Ctrl+V** in the SSH Codex composer. The footer shows `Receiving <filename>`
+while the file transfers. Images attach directly. Other files insert the
+quoted server path. A copied file takes precedence over its thumbnail and
+uses the client copy even when the same path exists on the server. The
+usual path protections apply. Drag and drop to transfer multiple files.
+
+Screenshots still work directly. The patched Linux CLI reads the client
+clipboard on demand over reverse SSH. No server display or X11 forwarding
+is needed. Use the terminal's normal paste shortcut for text.
 
 - Wayland uses `wl-paste` or Python 3 with PyGObject and GTK 3. On GNOME,
   the GTK reader briefly requests focus to receive the selection.
@@ -198,8 +203,8 @@ Use the terminal's normal paste shortcut for text.
 
 If image paste fails, verify that `ropen` works and that the client's SSH
 login can access its graphical session. The Linux helper checks the user
-systemd environment and the default Wayland socket. The CLI cancels a
-stalled paste after 20 seconds.
+systemd environment and the default Wayland socket. Clipboard reads have
+a 15-second SSH timeout. The overall paste deadline is two minutes.
 
 ### Install or update
 
@@ -218,5 +223,3 @@ also runs the check. Run `rdrop --cleanup` to check now.
 Receiver changes apply to the next drop. To update the integrations from
 this checkout, run `python3 codex/update.py --no-upgrade` and
 `bash yazi/install.sh`. Restart rebuilt apps and open a new Zsh prompt.
-To test the CLI with a private tmux session and simulated client, run
-`python3 codex/test_drop.py ~/.cache/codex-inline/active/current`.

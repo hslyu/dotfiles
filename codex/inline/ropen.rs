@@ -23,10 +23,7 @@ impl App {
             return false;
         }
         let TuiEvent::Mouse(mouse) = event else {
-            if matches!(
-                event,
-                TuiEvent::FocusLost | TuiEvent::Resize(_) | TuiEvent::Resume
-            ) {
+            if matches!(event, TuiEvent::FocusLost | TuiEvent::Resize(_) | TuiEvent::Resume) {
                 tui.link_hover.ropen_press = None;
             }
             return false;
@@ -70,34 +67,28 @@ impl App {
         else {
             return None;
         };
-        let (source, base) = if self
-            .conversation_frame
-            .panel_area()
-            .is_some_and(|area| area.contains(point))
-        {
-            let pane = self.sidebar()?;
-            let SidebarContent::Document(id) = pane.visible_content()? else {
-                return None;
+        let (source, base) =
+            if self.conversation_frame.panel_area().is_some_and(|area| area.contains(point)) {
+                let pane = self.sidebar()?;
+                let SidebarContent::Document(id) = pane.visible_content()? else {
+                    return None;
+                };
+                let doc = pane.documents.get(&id)?;
+                let DocumentSource::File { thread, .. } = doc.source else {
+                    return None;
+                };
+                (thread, Some(doc.path.parent()?))
+            } else if let Some(panes) = self.conversation_frame.side_pane()
+                && panes.passive.contains(point)
+            {
+                (panes.passive_thread, None)
+            } else {
+                if self.transcript_view.is_select_mode() {
+                    return None;
+                }
+                (self.current_displayed_thread_id()?, None)
             };
-            let doc = pane.documents.get(&id)?;
-            (doc.source, Some(doc.path.parent()?))
-        } else if let Some(panes) = self.conversation_frame.side_pane()
-            && panes.passive.contains(point)
-        {
-            (panes.passive_thread, None)
-        } else {
-            if self.transcript_view.is_select_mode() {
-                return None;
-            }
-            (self.current_displayed_thread_id()?, None)
-        };
-        Some(RopenPress {
-            source,
-            base,
-            link,
-            point,
-            backend: server.backend_id(),
-        })
+        Some(RopenPress { source, base, link, point, backend: server.backend_id() })
     }
 
     fn open_with_ropen(&mut self, server: &AppServerSession, press: RopenPress) {
@@ -112,7 +103,7 @@ impl App {
             );
             return;
         }
-        let resolver = server.request_view();
+        let resolver = server.file_system();
         let tx = self.app_event_tx.clone();
         tokio::spawn(async move {
             let result: Result<()> = async {
@@ -150,9 +141,7 @@ impl App {
             }
             .await;
             if let Err(error) = result {
-                tx.send(AppEvent::RopenFailed(format!(
-                    "Could not run ropen: {error}"
-                )));
+                tx.send(AppEvent::RopenFailed(format!("Could not run ropen: {error}")));
             }
         });
     }
@@ -166,7 +155,8 @@ impl App {
         let path = text.strip_prefix(['\'', '"']).unwrap_or(text);
         (path.starts_with("file:///")
             || path.strip_prefix('/').is_some_and(|rest| {
-                rest.split_once('/').is_some_and(|(root, _)| !root.is_empty() && !root.contains(' '))
+                rest.split_once('/')
+                    .is_some_and(|(root, _)| !root.is_empty() && !root.contains(' '))
             }))
             && text.len() <= 65536
             && !text.chars().any(char::is_control)
@@ -174,7 +164,9 @@ impl App {
     }
 
     pub(super) fn paste_or_drop(&mut self, tui: &mut tui::Tui, text: String) {
-        if !Self::is_drop_candidate(&text) || self.chat_widget.clipboard_paste_target(None).is_none() {
+        if !Self::is_drop_candidate(&text)
+            || self.chat_widget.clipboard_paste_target(None).is_none()
+        {
             self.chat_widget.handle_paste(text);
             return;
         }
@@ -185,6 +177,16 @@ impl App {
         let helper = std::path::PathBuf::from(home).join(".local/bin/rdrop");
         let thread = self.current_displayed_thread_id();
         let tx = self.app_event_tx.clone();
+        let label = std::sync::Arc::new(std::sync::OnceLock::new());
+        let path = crate::clipboard_paste::normalize_pasted_path(&text);
+        let name = path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.chars().any(char::is_control))
+            .unwrap_or("files");
+        let _ = label.set(format!("Receiving {name}"));
+        self.chat_widget.track_transfer(&label);
         tui.rdrop_pending += 1;
         tokio::spawn(async move {
             let result = tokio::process::Command::new(helper)
@@ -192,6 +194,7 @@ impl App {
                 .args(["--codex", &text])
                 .output()
                 .await;
+            drop(label);
             tx.send(AppEvent::Rdrop(thread, text, result));
         });
     }
@@ -224,8 +227,10 @@ impl App {
             _ => {
                 // A pasted Unix path may have been ordinary text all along.
                 self.chat_widget.handle_paste(text);
-                self.chat_widget
-                    .add_error_message("Could not receive files over SSH. Check the client path and ropen connection.".into());
+                self.chat_widget.add_error_message(
+                    "Could not receive files over SSH. Check the client path and ropen connection."
+                        .into(),
+                );
             }
         }
     }

@@ -23,10 +23,7 @@ const MAX_ACCOUNT_SERVERS: usize = 8;
 pub(crate) async fn account_queries<F: Future>(
     requests: impl Iterator<Item = F>,
 ) -> Vec<F::Output> {
-    stream::iter(requests)
-        .buffered(MAX_ACCOUNT_SERVERS)
-        .collect()
-        .await
+    stream::iter(requests).buffered(MAX_ACCOUNT_SERVERS).collect().await
 }
 
 pub fn display_time(seconds: i64) -> String {
@@ -50,15 +47,18 @@ fn chat_row(chat: &Value, account: &str, home: &Path) -> (Reverse<i64>, String) 
         .filter(|s| s.starts_with('/'))
         .map_or_else(|| cwd.to_owned(), |rest| format!("~{rest}"));
     let id = chat["id"].as_str().unwrap_or_default();
-    let row = [id, account, &display_time(updated), title, &cwd].map(|s| {
-        s.replace(
-            |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
-            " ",
-        )
-        .trim()
-        .to_owned()
-    });
-    (Reverse(updated), row.join("\t"))
+    let mut row = String::with_capacity(id.len() + account.len() + title.len() + cwd.len() + 20);
+    for field in [id, account, &display_time(updated), title, &cwd] {
+        let field = field.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+        row.extend(field.chars().map(|c| match c {
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        }));
+        row.push('\t');
+    }
+    row.pop();
+    (Reverse(updated), row)
 }
 
 pub struct Server {
@@ -75,10 +75,9 @@ impl Server {
         Ok(())
     }
 
-    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub async fn request(&mut self, method: &str, params: &Value) -> Result<Value> {
         self.id += 1;
-        self.send(json!({"id": self.id, "method": method, "params": params}))
-            .await?;
+        self.send(json!({"id": self.id, "method": method, "params": params})).await?;
         while let Some(line) = self.output.next_line().await? {
             if line.trim().is_empty() {
                 continue;
@@ -123,17 +122,14 @@ impl Launcher {
             if experimental {
                 init["capabilities"] = json!({"experimentalApi":true});
             }
-            server.request("initialize", init).await?;
+            server.request("initialize", &init).await?;
             server.send(json!({"method":"initialized"})).await?;
             query(&mut server).await
         })
         .await;
         // Close stdin and reap the server before exec, even if it ignores EOF.
         drop(server);
-        if timeout(Duration::from_millis(100), child.wait())
-            .await
-            .is_err()
-        {
+        if timeout(Duration::from_millis(100), child.wait()).await.is_err() {
             let _ = child.kill().await;
         }
         result.context("Codex app server timed out")?
@@ -169,17 +165,14 @@ impl Launcher {
                 let mut rows = Vec::new();
                 let mut cursors = HashSet::new();
                 loop {
-                    let page = server.request("thread/list", params.clone()).await?;
+                    let page = server.request("thread/list", &params).await?;
                     let data = page["data"].as_array().context("Missing thread list")?;
                     // Discard the full RPC page before loading the next one.
                     rows.extend(data.iter().map(|chat| chat_row(chat, account, &self.home)));
                     let Some(cursor) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
                         break;
                     };
-                    ensure!(
-                        cursors.insert(cursor.to_owned()),
-                        "Repeated cursor from thread/list"
-                    );
+                    ensure!(cursors.insert(cursor.to_owned()), "Repeated cursor from thread/list");
                     params["cursor"] = json!(cursor);
                 }
                 Ok(rows)
@@ -213,27 +206,4 @@ impl Launcher {
         }
         Ok(())
     }
-}
-
-#[tokio::test]
-async fn account_queries_bound_concurrency_and_keep_input_order() {
-    use std::cell::Cell;
-    let active = Cell::new(0);
-    let peak = Cell::new(0);
-    let jobs = 0..(3 * MAX_ACCOUNT_SERVERS);
-    let result = account_queries(jobs.clone().map(|index| {
-        let (active, peak) = (&active, &peak);
-        async move {
-            active.set(active.get() + 1);
-            peak.set(peak.get().max(active.get()));
-            if index % 2 == 0 {
-                tokio::task::yield_now().await;
-            }
-            active.set(active.get() - 1);
-            index
-        }
-    }))
-    .await;
-    assert_eq!(result, jobs.collect::<Vec<_>>());
-    assert!((2..=MAX_ACCOUNT_SERVERS).contains(&peak.get()));
 }

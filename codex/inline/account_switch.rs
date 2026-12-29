@@ -27,19 +27,21 @@ impl AccountRow {
     }
 }
 
+async fn account_output(
+    launcher: std::ffi::OsString,
+    option: &str,
+    seconds: u64,
+) -> Option<Vec<u8>> {
+    let mut cmd = tokio::process::Command::new(launcher);
+    cmd.args(["accounts", option]).stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(seconds), cmd.output()).await.ok()?.ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 async fn load_accounts() -> Option<Vec<AccountRow>> {
-    let mut cmd = tokio::process::Command::new(std::env::var_os("CODEX_INLINE_LAUNCHER")?);
-    cmd.args(["accounts", "--json"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(25), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let rows: Vec<AccountRow> = serde_json::from_slice(&out.stdout).ok()?;
+    let launcher = std::env::var_os("CODEX_INLINE_LAUNCHER")?;
+    let rows: Vec<AccountRow> =
+        serde_json::from_slice(&account_output(launcher, "--json", 25).await?).ok()?;
     (rows.iter().filter(|a| a.current).count() == 1).then_some(rows)
 }
 
@@ -55,9 +57,7 @@ impl App {
     // Trigger only on a live final answer. Do not poll unused panes or switch
     // during replay. Recheck the turn and all drafts when the probe returns.
     pub(super) fn balance_after_turn(&mut self, tui: &mut tui::Tui, id: ThreadId) {
-        if tui
-            .balance_checked
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
+        if tui.balance_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(120))
             || !self.ready_to_balance(tui, id)
         {
             return;
@@ -71,16 +71,8 @@ impl App {
         tui.balance_checked = Some(std::time::Instant::now());
         let tx = self.app_event_tx.clone();
         tokio::spawn(async move {
-            let mut cmd = tokio::process::Command::new(launcher);
-            cmd.args(["accounts", "--balance"])
-                .stdin(Stdio::null())
-                .kill_on_drop(true);
-            let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await
-            else {
-                return;
-            };
-            if output.status.success()
-                && let Ok(account) = String::from_utf8(output.stdout)
+            if let Some(output) = account_output(launcher, "--balance", 20).await
+                && let Ok(account) = String::from_utf8(output)
                 && !account.trim().is_empty()
             {
                 tx.send(AppEvent::BalanceReady(id, turn, account.trim().to_owned()));
@@ -105,8 +97,7 @@ impl App {
         tui.account_read_pending = true;
         let thread = self.current_displayed_thread_id();
         let tx = self.app_event_tx.clone();
-        self.chat_widget
-            .add_info_message("Checking account usage…".into(), None);
+        self.chat_widget.add_info_message("Checking account usage…".into(), None);
         tokio::spawn(async move {
             tx.send(AppEvent::AccountsLoaded(thread, load_accounts().await));
         });
@@ -132,28 +123,17 @@ impl App {
         {
             return Some("Switch from a saved local main chat.");
         }
-        if self
-            .threads
-            .side_threads
-            .values()
-            .any(|s| s.storage == SideChatStorage::Temporary)
-        {
+        if self.threads.side_threads.values().any(|s| s.storage == SideChatStorage::Temporary) {
             return Some("Close temporary side chats before switching.");
         }
         if tui.rdrop_pending > 0
             || self.pending_right_click_paste.is_some()
             || self.voice_owner_thread_id().is_some()
-            || self
-                .thread_views
-                .iter_mut()
-                .any(|(_, v)| v.chat_widget.account_switch_busy())
+            || self.thread_views.iter_mut().any(|(_, v)| v.chat_widget.account_switch_busy())
             || self.threads.thread_event_channels.values().any(|channel| {
                 channel.store.try_lock().map_or(true, |store| {
                     store.active_turn_id().is_some()
-                        || store
-                            .input_state
-                            .as_ref()
-                            .is_some_and(|state| state.has_unsent_input())
+                        || store.input_state.as_ref().is_some_and(|state| state.has_unsent_input())
                 })
             })
         {
@@ -182,9 +162,7 @@ impl App {
             return;
         };
         rows.sort_by(|a, b| {
-            b.current
-                .cmp(&a.current)
-                .then_with(|| b.remaining.total_cmp(&a.remaining))
+            b.current.cmp(&a.current).then_with(|| b.remaining.total_cmp(&a.remaining))
         });
         let blocked = self.switch_blocker(tui, id);
         let checked = std::time::Instant::now();
@@ -213,15 +191,11 @@ impl App {
                 }
             })
             .collect();
+        let subtitle = blocked
+            .unwrap_or("Enter resumes this chat under the selected login. App access may change.");
         self.chat_widget.show_selection_view(SelectionViewParams {
             title: Some("Accounts · remaining usage".into()),
-            subtitle: Some(
-                blocked
-                    .unwrap_or(
-                        "Enter resumes this chat under the selected login. App access may change.",
-                    )
-                    .into(),
-            ),
+            subtitle: Some(subtitle.into()),
             items,
             ..SelectionViewParams::picker()
         });

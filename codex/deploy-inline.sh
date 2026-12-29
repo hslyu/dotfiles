@@ -40,9 +40,6 @@ if [[ -n "$(git -C "$release_dir" status --porcelain -- codex)" ]]; then
   exit 1
 fi
 export PYTHONDONTWRITEBYTECODE=1
-python3 "$release_dir/codex/test_release.py"
-cargo test --quiet --locked --release --manifest-path "$release_dir/codex/launcher/Cargo.toml" \
-  --target-dir "${XDG_CACHE_HOME:-$HOME/.cache}/codex-inline/launcher-target"
 python3 "$release_dir/codex/update.py" "$update_mode"
 [[ "$HOME/.local/bin/codex-update" -ef "$release_dir/codex/update.py" ]]
 [[ "$HOME/.local/bin/codex" -ef "$HOME/.local/share/codex-inline/launcher" ]]

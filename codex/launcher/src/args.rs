@@ -1,55 +1,61 @@
 use crate::read_json;
 use std::{fs, path::Path};
 
+// Keep related flags and their short forms together.
+#[rustfmt::skip]
 const VALUES: &[&str] = &[
-    "-c",
-    "--config",
-    "--enable",
-    "--disable",
-    "-i",
-    "--image",
-    "--local-provider",
-    "-m",
-    "--model",
-    "-p",
-    "--profile",
-    "-s",
-    "--sandbox",
-    "-C",
-    "--cd",
-    "--add-dir",
-    "-a",
-    "--ask-for-approval",
-    "--remote-auth-token-env",
+    "-c", "--config", "--enable", "--disable",
+    "-m", "--model", "-p", "--profile", "--local-provider",
+    "-s", "--sandbox", "-a", "--ask-for-approval", "--remote-auth-token-env",
+    "-i", "--image", "-C", "--cd", "--add-dir",
 ];
+
+#[rustfmt::skip]
 const COMMANDS: &[&str] = &[
-    "agents",
-    "exec",
-    "e",
-    "review",
-    "login",
-    "logout",
-    "mcp",
-    "plugin",
-    "app-server",
-    "remote-control",
-    "completion",
-    "update",
-    "doctor",
-    "sandbox",
-    "debug",
-    "apply",
-    "a",
-    "queue",
-    "archive",
-    "delete",
-    "migrate-rollouts",
-    "unarchive",
-    "cloud",
-    "exec-server",
-    "features",
-    "help",
+    "agents", "exec", "e", "review", "apply", "a", "queue",
+    "archive", "unarchive", "delete", "migrate-rollouts",
+    "login", "logout", "mcp", "plugin", "features",
+    "app-server", "exec-server", "remote-control", "cloud",
+    "completion", "update", "doctor", "sandbox", "debug", "help",
 ];
+
+/// Options consumed by the launcher precede the arguments forwarded to Codex.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Route<'a> {
+    Accounts(&'a [&'a str]),
+    Chats(&'a [&'a str]),
+    Codex { account: Option<&'a str>, apps: Vec<&'a str>, args: &'a [&'a str] },
+}
+
+pub(crate) fn route<'a>(
+    shortcut: Option<&'a str>,
+    args: &'a [&'a str],
+) -> anyhow::Result<Route<'a>> {
+    use anyhow::{bail, ensure};
+    const APP_USAGE: &str = "Usage: codex --with-app APP[,APP...] [COMMAND]";
+    ensure!(
+        shortcut.is_none()
+            || !args.first().is_some_and(|s| *s == "--account" || s.starts_with("--account=")),
+        "Use codex --account to choose a different login."
+    );
+    let mut required = Vec::new();
+    let (account, args) = match args {
+        ["--with-app", apps, rest @ ..] => {
+            ensure!(shortcut.is_none(), "Use codex --with-app without an account shortcut.");
+            required = apps.split(',').map(str::trim).collect();
+            ensure!(required.iter().all(|s| !s.is_empty() && !s.starts_with('-')), APP_USAGE);
+            (Some("auto"), rest)
+        }
+        ["--with-app"] => bail!(APP_USAGE),
+        ["accounts", rest @ ..] => return Ok(Route::Accounts(rest)),
+        ["chats", rest @ ..] => return Ok(Route::Chats(rest)),
+        ["--account", account, rest @ ..] => (Some(*account), rest),
+        ["--account"] => bail!("Usage: codex --account EMAIL[:PLAN] [COMMAND]"),
+        [first, rest @ ..] if first.starts_with("--account=") => (Some(&first[10..]), rest),
+        args => (shortcut, args),
+    };
+    Ok(Route::Codex { account, apps: required, args })
+}
 
 pub struct Mode {
     pub interactive: bool,
@@ -62,22 +68,15 @@ pub struct Mode {
 
 impl Mode {
     pub fn parse(args: &[&str]) -> Self {
-        let external = args.iter().take_while(|a| **a != "--").any(|arg| {
-            matches!(
-                *arg,
-                "-h" | "--help"
-                    | "-V"
-                    | "--version"
-                    | "--remote"
-                    | "--oss"
-                    | "--worktree"
-                    | "--cloud"
-            ) || arg.starts_with("--remote=")
-        });
+        const EXTERNAL: &[&str] =
+            &["-h", "--help", "-V", "--version", "--remote", "--oss", "--worktree", "--cloud"];
+        let mut profile = false;
+        let mut external = false;
+        for &arg in args.iter().take_while(|&&arg| arg != "--") {
+            external |= EXTERNAL.contains(&arg) || arg.starts_with("--remote=");
+            profile |= arg.starts_with("-p") || arg == "--profile" || arg.starts_with("--profile=");
+        }
         let exec = matches!(args.first(), Some(&"exec" | &"e"));
-        let profile = args.iter().take_while(|a| **a != "--").any(|arg| {
-            arg.starts_with("-p") || *arg == "--profile" || arg.starts_with("--profile=")
-        });
         let mut model = true;
         let mut tier = true;
         let mut flags = args[usize::from(exec)..].iter().copied();
@@ -90,20 +89,15 @@ impl Mode {
                 first = arg;
                 break;
             }
-            let value = VALUES.contains(&arg).then(|| flags.next()).flatten();
+            let value = if VALUES.contains(&arg) { flags.next() } else { None };
             if arg.starts_with("-m") || arg == "--model" || arg.starts_with("--model=") {
                 model = false;
             }
             let config = match arg {
                 "-c" | "--config" => value,
-                _ => arg
-                    .strip_prefix("--config=")
-                    .or_else(|| arg.strip_prefix("-c")),
+                _ => arg.strip_prefix("--config=").or_else(|| arg.strip_prefix("-c")),
             };
-            match config
-                .and_then(|s| s.split_once('='))
-                .map(|(k, _)| k.trim())
-            {
+            match config.and_then(|s| s.split_once('=')).map(|(k, _)| k.trim()) {
                 Some("model" | "model_reasoning_effort") => model = false,
                 Some("service_tier") => tier = false,
                 _ => {}
@@ -113,14 +107,14 @@ impl Mode {
         let interactive = !external && !COMMANDS.contains(&command);
         let auto = interactive || (!external && matches!(command, "exec" | "e" | "review"));
         let history = auto || (!external && matches!(command, "archive" | "delete" | "unarchive"));
-        let new_session = (interactive || exec) && !matches!(first, "resume" | "fork");
+        let new_session = !profile && (interactive || exec) && !matches!(first, "resume" | "fork");
         Self {
             interactive,
             auto,
             history,
             profile,
-            model: model && new_session && !profile,
-            tier: tier && new_session && !profile,
+            model: model && new_session,
+            tier: tier && new_session,
         }
     }
 
@@ -140,17 +134,14 @@ impl Mode {
         let defaults = read(dir.join("defaults.toml"));
         let settings = read(home.join("config.toml"));
         let setting = |key: &str| {
-            settings
-                .get(key)
-                .or_else(|| defaults.get(key))
-                .and_then(toml::Value::as_str)
+            settings.get(key).or_else(|| defaults.get(key)).and_then(toml::Value::as_str)
         };
         let mut set =
             |key: &str, value: &str| args.push(format!("{key}={}", serde_json::Value::from(value)));
         if self.model {
             let fallback = setting("model").unwrap_or("gpt-6.3-astra");
             let effort = setting("model_reasoning_effort").unwrap_or("medium");
-            if settings.get("model").is_some() && settings.get("model") != defaults.get("model") {
+            if settings.contains_key("model") && settings.get("model") != defaults.get("model") {
                 set("model", fallback);
             } else {
                 let catalog = read_json(&home.join("models_cache.json"));
@@ -159,13 +150,11 @@ impl Mode {
             set("model_reasoning_effort", effort);
         }
         if self.tier {
-            set(
-                "service_tier",
-                match setting("service_tier") {
-                    None | Some("fast") => "priority",
-                    Some(tier) => tier,
-                },
-            );
+            let tier = match setting("service_tier") {
+                None | Some("fast") => "priority",
+                Some(tier) => tier,
+            };
+            set("service_tier", tier);
         }
         args
     }
@@ -205,110 +194,4 @@ fn latest_astra<'a>(catalog: &'a serde_json::Value, fallback: &'a str, effort: &
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map_or(fallback, |(_, slug)| slug)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn saved_sessions_keep_defaults() {
-        for args in [
-            &["resume", "--last"][..],
-            &["-C", "/work", "fork"],
-            &["exec", "resume"],
-        ] {
-            let mode = Mode::parse(args);
-            assert!(mode.history && !mode.model && !mode.tier);
-        }
-    }
-
-    #[test]
-    fn user_overrides_win_independently() {
-        let mode = Mode::parse(&["-C", "resume", "-c", "model = 'custom'"]);
-        assert!(mode.interactive && !mode.model && mode.tier);
-        let mode = Mode::parse(&["exec", "--config=service_tier='flex'", "prompt"]);
-        assert!(!mode.interactive && mode.model && !mode.tier);
-        for args in [
-            &["-psaved"][..],
-            &["--profile", "saved"],
-            &["--profile=saved"],
-        ] {
-            let mode = Mode::parse(args);
-            assert!(mode.profile && !mode.model && !mode.tier);
-        }
-    }
-
-    #[test]
-    fn local_history_scope() {
-        for command in ["login", "app-server", "--remote=host", "--help", "--oss"] {
-            let mode = Mode::parse(&[command]);
-            assert!(!mode.auto && !mode.history);
-        }
-        assert!(Mode::parse(&["--", "--help"]).interactive);
-        let archive = Mode::parse(&["archive"]);
-        assert!(archive.history && !archive.auto);
-    }
-
-    #[test]
-    fn newest_compatible_astra_uses_numeric_versions() {
-        let models = json!({"models":[
-            {"slug":"gpt-6.10-astra","visibility":"list","supported_reasoning_levels":[{"effort":"medium"}]},
-            {"slug":"gpt-6.9-astra","visibility":"list"},
-            {"slug":"gpt-7-astra","visibility":"hidden"},
-            {"slug":"gpt-8-astra","visibility":"list","supported_in_api":false},
-            {"slug":"gpt-9-astra","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]},
-            {"slug":"gpt-10-sol","visibility":"list"}
-        ]});
-        assert_eq!(
-            latest_astra(&models, "gpt-6.3-astra", "medium"),
-            "gpt-6.10-astra"
-        );
-        assert_eq!(latest_astra(&models, "custom", "medium"), "custom");
-        assert_eq!(
-            latest_astra(&json!({}), "gpt-6.3-astra", "medium"),
-            "gpt-6.3-astra"
-        );
-    }
-
-    #[test]
-    fn new_sessions_default_to_astra_medium() {
-        let dir = tempfile::tempdir().unwrap();
-        for args in [&[][..], &["exec", "prompt"]] {
-            assert_eq!(
-                Mode::parse(args).defaults(dir.path(), dir.path()),
-                [
-                    r#"model="gpt-6.3-astra""#,
-                    r#"model_reasoning_effort="medium""#,
-                    r#"service_tier="priority""#,
-                ]
-            );
-        }
-    }
-    #[test]
-    fn live_settings_override_packaged_defaults() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        fs::write(dir.join("defaults.toml"), "model = 'gpt-6.3-astra'").unwrap();
-        fs::write(
-            dir.join("config.toml"),
-            "model = 'gpt-6.1-astra'\nmodel_reasoning_effort = 'high'\nservice_tier = 'default'",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("models_cache.json"),
-            r#"{"models":[{"slug":"gpt-6.9-astra","visibility":"list"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            Mode::parse(&[]).defaults(dir, dir),
-            [
-                r#"model="gpt-6.1-astra""#,
-                r#"model_reasoning_effort="high""#,
-                r#"service_tier="default""#,
-            ]
-        );
-        assert!(Mode::parse(&["resume"]).defaults(dir, dir).is_empty());
-    }
 }

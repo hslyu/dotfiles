@@ -158,7 +158,10 @@ class LocalOpenTests(unittest.TestCase):
         unrelated = self.cache / 'unrelated'
         unrelated.mkdir()
         (unrelated / 'keep').write_text('keep')
-        old = time.time() - 8 * 24 * 60 * 60
+        cutoff = time.time() - 24 * 60 * 60
+        old = cutoff - 60
+        fresh = cutoff + 60
+        os.utime(recent.parent, (fresh, fresh))
         for path in (expired.parent, unrelated):
             os.utime(path, (old, old))
         self.transfer(self.source('new'))
