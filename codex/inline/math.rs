@@ -4,11 +4,8 @@ use super::{
     valid_cell,
 };
 use image::{Rgb, RgbImage};
-use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
-    path::Path,
     process::{Command, Stdio},
     sync::LazyLock,
 };
@@ -76,19 +73,27 @@ fn raster(source: &str, cols: u16, cell: CellSize, rows: u32) -> Option<(RgbImag
 
 // Preserve colored TeX accents against the dark theme. Selection uses total ink coverage.
 fn tint(image: &mut RgbImage, (bg, ink): (u32, u32), selected: bool) {
+    // TeX mostly produces grayscale pixels. Blend each possible shade only once.
+    let shades: [[u8; 3]; 256] = std::array::from_fn(|i| {
+        let gray = i as u32;
+        [16, 8, 0].map(|shift| {
+            let paper = (bg >> shift) & 255;
+            let text = (ink >> shift) & 255;
+            ((paper * gray + text * (255 - gray)) / 255) as u8
+        })
+    });
     for Rgb(rgb) in image.pixels_mut() {
         let low = *rgb.iter().min().unwrap();
         let high = if selected { low } else { *rgb.iter().max().unwrap() };
-        let lift = (f64::from(high - low) * 0.32).round_ties_even() as u32;
-        for (value, shift) in rgb.iter_mut().zip([16, 8, 0]) {
-            let base = ((bg >> shift) & 255) * u32::from(high)
-                + ((ink >> shift) & 255) * u32::from(255 - high);
-            let accent = if selected {
-                0
-            } else {
-                (f64::from(*value - low) * 0.55).round_ties_even() as u32
-            };
-            *value = (base / 255 + accent + lift).min(255) as u8;
+        let base = shades[usize::from(high)];
+        if low == high {
+            *rgb = base;
+            continue;
+        }
+        let lift = (f64::from(high - low) * 0.32).round_ties_even() as u8;
+        for (value, shade) in rgb.iter_mut().zip(base) {
+            let accent = (f64::from(*value - low) * 0.55).round_ties_even() as u8;
+            *value = shade.saturating_add(accent + lift);
         }
     }
 }
@@ -102,29 +107,7 @@ pub fn draft(source: &str, cols: u16, cell: CellSize) -> Option<RgbImage> {
     Some(image)
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Formula {
-    #[serde(flatten)]
-    pub media: Metadata,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selected_key: Option<String>,
-}
-
-impl Formula {
-    fn save(&self, cache: &Path, image: &RgbImage) -> Option<()> {
-        let dir = cache.join(&self.media.key);
-        fs::create_dir_all(&dir).ok()?;
-        let mut file = tempfile::NamedTempFile::new_in(&dir).ok()?;
-        image.write_to(&mut file, image::ImageFormat::Png).ok()?;
-        file.persist(dir.join("image.png")).ok()?;
-        let mut json = tempfile::NamedTempFile::new_in(&dir).ok()?;
-        json.write_all(&serde_json::to_vec(self).ok()?).ok()?;
-        json.persist(dir.join("media.json")).ok()?;
-        Some(())
-    }
-}
-
-pub fn display(source: &str, cols: u16, cell: CellSize) -> Option<Formula> {
+pub fn display(source: &str, cols: u16, cell: CellSize) -> Option<Metadata> {
     let body = source
         .strip_prefix("$$")
         .and_then(|s| s.strip_suffix("$$"))
@@ -144,16 +127,15 @@ pub fn display(source: &str, cols: u16, cell: CellSize) -> Option<Formula> {
     };
     let selection = |key: &str| cache_key(format!("selected:{key}"));
     let cached = |key: &str| {
-        let dir = cache.join(key);
-        let hit: Formula = serde_json::from_slice(&fs::read(dir.join("media.json")).ok()?).ok()?;
+        let hit = Metadata::read(&cache, key)?;
         let selected = hit.selected_key.as_ref()?;
-        (hit.media.valid_for(key)
-            && hit.media.cell == cell
-            && hit.media.cols <= cols
-            && *selected == selection(key)
-            && dir.join("image.png").is_file()
-            && cache.join(selected).join("image.png").is_file()
-            && cache.join(selected).join("media.json").is_file())
+        if hit.cell != cell || hit.cols > cols || *selected != selection(key) {
+            return None;
+        }
+        let selected = cache.join(selected);
+        (cache.join(key).join("image.png").is_file()
+            && selected.join("image.png").is_file()
+            && selected.join("media.json").is_file())
         .then_some(hit)
     };
     let full = key(240);
@@ -165,13 +147,13 @@ pub fn display(source: &str, cols: u16, cell: CellSize) -> Option<Formula> {
     let width = (image.width() / u32::from(w)) as u16;
     let rows = (image.height() / u32::from(h)) as u16;
     let key = if fits { full } else { key(cols) };
-    let media = Metadata { key: selection(&key), cols: width, rows, cell };
-    let mut result = Formula { media, selected_key: None };
-    let mut selected = image.clone();
-    tint(&mut selected, SELECTED, true);
-    result.save(&cache, &selected)?;
-    result.selected_key = Some(std::mem::replace(&mut result.media.key, key));
+    let selected = Metadata::new(selection(&key), width, rows, cell);
+    let mut highlight = image.clone();
+    tint(&mut highlight, SELECTED, true);
+    selected.save_png(&cache, &highlight)?;
+
+    let normal = Metadata { key, selected_key: Some(selected.key), ..selected };
     tint(&mut image, colors, false);
-    result.save(&cache, &image)?;
-    Some(result)
+    normal.save_png(&cache, &image)?;
+    Some(normal)
 }

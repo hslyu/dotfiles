@@ -251,6 +251,21 @@ When another app takes focus, the active tmux pane keeps its WezTerm
 formulas and images. Idle placement refreshes pause until focus returns.
 Switching tmux windows or panes still clears the old pane's placements.
 The same client can restore them without uploading the pixels again.
+When a background pane first confirms Kitty graphics after becoming visible,
+Codex sets `allow-passthrough all` on that pane. This lets tmux forward
+its image deletion commands after the next window switch.
+
+If a formula from another window remains visible after an update, check
+the **source** pane. An older Codex process may still have `on` even when
+new sessions have `all`.
+
+```sh
+tmux list-panes -s -F '#{window_index} #{pane_id} #{pane_current_command} #{allow-passthrough}'
+```
+
+To keep that Codex process running, use `tmux set-option -p -t %N allow-passthrough all`
+with its pane ID in place of `%N`. Visit the source window and switch away
+again so Codex can redraw and retire its images. Leave the global setting at `on`.
 
 Deployment checks the launcher and updater links, the active shared-history runtime and its
 version against the native CLI. The SSH connection is isolated so the next

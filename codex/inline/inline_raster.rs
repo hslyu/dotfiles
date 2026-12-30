@@ -39,6 +39,8 @@ pub struct Metadata {
     pub cols: u16,
     pub rows: u16,
     pub cell: CellSize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_key: Option<String>,
 }
 
 pub fn valid_cell(cell: CellSize) -> bool {
@@ -131,11 +133,43 @@ fn pad(image: RgbImage, width: u32, height: u32, center: bool) -> RgbImage {
 }
 
 impl Metadata {
-    fn publish(&self, directory: &Path) -> Option<()> {
-        let mut json = tempfile::NamedTempFile::new_in(directory).ok()?;
+    fn new(key: String, cols: u16, rows: u16, cell: CellSize) -> Self {
+        Self { key, cols, rows, cell, selected_key: None }
+    }
+
+    // Publish the metadata only once the corresponding pixels are in place.
+    fn save(
+        &self,
+        cache: &Path,
+        name: &str,
+        encode: impl FnOnce(&mut std::fs::File) -> Option<()>,
+    ) -> Option<()> {
+        let dir = cache.join(&self.key);
+        std::fs::create_dir_all(&dir).ok()?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir).ok()?;
+        encode(file.as_file_mut())?;
+        file.persist(dir.join(name)).ok()?;
+        let mut json = tempfile::NamedTempFile::new_in(&dir).ok()?;
         json.write_all(&serde_json::to_vec(self).ok()?).ok()?;
-        json.persist(directory.join("media.json")).ok()?;
+        json.persist(dir.join("media.json")).ok()?;
         Some(())
+    }
+
+    fn save_png(&self, cache: &Path, image: &RgbImage) -> Option<()> {
+        self.save(cache, "image.png", |file| image.write_to(file, image::ImageFormat::Png).ok())
+    }
+
+    fn save_jpeg(&self, cache: &Path, image: &RgbImage) -> Option<()> {
+        self.save(cache, "image.jpg", |file| {
+            JpegEncoder::new_with_quality(file, 90).encode_image(image).ok()
+        })
+    }
+
+    fn copy_jpeg(&self, cache: &Path, source: &Path) -> Option<()> {
+        self.save(cache, "image.jpg", |file| {
+            std::io::copy(&mut std::fs::File::open(source).ok()?, file).ok()?;
+            Some(())
+        })
     }
 
     pub fn read(directory: &Path, key: &str) -> Option<Self> {
@@ -158,7 +192,7 @@ impl Metadata {
         }
     }
 
-    pub fn valid_for(&self, key: &str) -> bool {
+    fn valid_for(&self, key: &str) -> bool {
         self.key == key
             && (1..=240).contains(&self.cols)
             && (1..=30).contains(&self.rows)
@@ -197,10 +231,8 @@ impl LocalImage {
             "{version}:{:?}:{:?}:{}:{cols}:{cell:?}",
             self.path, self.modified, self.len
         ));
-        let directory = cache.join(&key);
-        let output = directory.join(file);
         if let Some(meta) = Metadata::read(&cache, &key)
-            && output.is_file()
+            && cache.join(&key).join(file).is_file()
         {
             return Some(meta);
         }
@@ -220,24 +252,15 @@ impl LocalImage {
             .min(30.0 * f64::from(cell[1]) / f64::from(h));
         let width = (f64::from(w) * scale).round().max(1.0) as u32;
         let height = (f64::from(h) * scale).round().max(1.0) as u32;
-        let meta = Metadata {
-            key,
-            cols: width.div_ceil(u32::from(cell[0])) as u16,
-            rows: height.div_ceil(u32::from(cell[1])) as u16,
-            cell,
-        };
-        std::fs::create_dir_all(&directory).ok()?;
-        let mut encoded = tempfile::NamedTempFile::new_in(&directory).ok()?;
+        let [cw, ch] = cell.map(u32::from);
+        let meta = Metadata::new(key, width.div_ceil(cw) as u16, height.div_ceil(ch) as u16, cell);
         if let Some(image) = image {
             let image = imageops::resize(&image, width, height, FilterType::Lanczos3);
-            let [cw, ch] = cell.map(u32::from);
             let canvas = pad(image, u32::from(meta.cols) * cw, u32::from(meta.rows) * ch, false);
-            canvas.write_to(&mut encoded, image::ImageFormat::Png).ok()?;
+            meta.save_png(&cache, &canvas)?;
         } else {
-            std::io::copy(&mut std::fs::File::open(&self.path).ok()?, &mut encoded).ok()?;
+            meta.copy_jpeg(&cache, &self.path)?;
         }
-        encoded.persist(output).ok()?;
-        meta.publish(&directory)?;
         Some(meta)
     }
 }
@@ -259,17 +282,14 @@ pub fn prepare_pdf_asset(source: &Path) -> Option<(Metadata, [u32; 2])> {
     let key =
         cache_key(format!("pdf-asset-v1:{source:?}:{:?}:{}", stat.modified().ok()?, stat.len()));
     let cache = cache_directory();
-    let folder = cache.join(&key);
-    let path = folder.join("image.jpg");
     if let Some(meta) = Metadata::read(&cache, &key) {
-        let (width, height) = image::image_dimensions(&path).ok()?;
+        let (width, height) = image::image_dimensions(cache.join(&key).join("image.jpg")).ok()?;
         return Some((meta, [width, height]));
     }
-    std::fs::create_dir_all(&folder).ok()?;
-    let mut jpeg = tempfile::NamedTempFile::new_in(&folder).ok()?;
+    let meta = Metadata::new(key, 1, 1, [8, 16]);
     let direct = direct_jpeg(source).filter(|&(w, h)| w.max(h) <= 2200 && valid_size(w, h));
     let size = if let Some((width, height)) = direct {
-        std::io::copy(&mut std::fs::File::open(source).ok()?, &mut jpeg).ok()?;
+        meta.copy_jpeg(&cache, source)?;
         [width, height]
     } else {
         let image = read_image(source)?;
@@ -280,12 +300,9 @@ pub fn prepare_pdf_asset(source: &Path) -> Option<(Metadata, [u32; 2])> {
         } else {
             image
         };
-        JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&image).ok()?;
+        meta.save_jpeg(&cache, &image)?;
         [image.width(), image.height()]
     };
-    jpeg.persist(path).ok()?;
-    let meta = Metadata { key, cols: 1, rows: 1, cell: [8, 16] };
-    meta.publish(&folder)?;
     Some((meta, size))
 }
 
@@ -340,13 +357,8 @@ pub fn prepare_pdf_view(source: &Path, spec: PdfViewSpec) -> Option<Metadata> {
     let crop = imageops::crop_imm(&image, left, top, crop_width, crop_height).to_image();
     let scaled = imageops::resize(&crop, scaled_width, scaled_height, FilterType::Triangle);
     let canvas = pad(scaled, width, height, true);
-    let directory = cache.join(&key);
-    std::fs::create_dir_all(&directory).ok()?;
-    let mut jpeg = tempfile::NamedTempFile::new_in(&directory).ok()?;
-    JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&canvas).ok()?;
-    jpeg.persist(directory.join("image.jpg")).ok()?;
-    let meta = Metadata { key, cols: spec.cols, rows: spec.rows, cell: spec.cell };
-    meta.publish(&directory)?;
+    let meta = Metadata::new(key, spec.cols, spec.rows, spec.cell);
+    meta.save_jpeg(&cache, &canvas)?;
     Some(meta)
 }
 

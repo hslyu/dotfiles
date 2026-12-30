@@ -52,39 +52,31 @@ impl Placement {
     pub(crate) fn draft(image: crate::transcript_image::TranscriptImage) -> Option<Self> {
         let area = Rect::new(0, 0, image.columns, image.rows);
         let pixels = image::DynamicImage::ImageRgba8(image.pixels).into_rgb8();
-        if image.protocol == crate::pets::ImageProtocol::Sixel {
-            return Self::draft_sixel(
-                area,
-                &pixels,
-                [image.cell_width as u16, image.cell_height as u16],
-            );
-        }
-        Self::draft_png(area, &pixels)
+        let cell = [image.cell_width as u16, image.cell_height as u16];
+        Self::draft_tile(area, &pixels, cell, image.protocol)
     }
 
-    fn draft_png(area: Rect, pixels: &image::RgbImage) -> Option<Self> {
-        let mut png = std::io::Cursor::new(Vec::new());
-        pixels.write_to(&mut png, image::ImageFormat::Png).ok()?;
-        Some(Self::draft_packet(
-            area,
-            Source::Pixels([0, 0, pixels.width(), pixels.height()]),
-            png.into_inner(),
-        ))
-    }
-
-    fn draft_sixel(area: Rect, pixels: &image::RgbImage, cell: CellSize) -> Option<Self> {
-        let packet = Raster::new(pixels, cell).slice(0, 0, area.width, area.height, true)?;
-        Some(Self::draft_packet(area, Source::Cells { left: 0, top: 0 }, packet))
-    }
-
-    fn draft_packet(area: Rect, source: Source, packet: Vec<u8>) -> Self {
+    fn draft_tile(
+        area: Rect,
+        pixels: &image::RgbImage,
+        cell: CellSize,
+        protocol: crate::pets::ImageProtocol,
+    ) -> Option<Self> {
         use sha2::{Digest, Sha256};
-        Self {
+        let (source, packet) = if protocol == crate::pets::ImageProtocol::Sixel {
+            let sixel = Raster::new(pixels, cell).slice(0, 0, area.width, area.height, true)?;
+            (Source::Cells { left: 0, top: 0 }, sixel)
+        } else {
+            let mut png = std::io::Cursor::new(Vec::new());
+            pixels.write_to(&mut png, image::ImageFormat::Png).ok()?;
+            (Source::Pixels([0, 0, pixels.width(), pixels.height()]), png.into_inner())
+        };
+        Some(Self {
             key: format!("draft-{:x}", Sha256::digest(&packet)),
             area,
             source,
             kind: PlacementKind::Draft(packet.into()),
-        }
+        })
     }
 
     pub(crate) fn at(mut self, area: Rect) -> Self {
@@ -136,7 +128,7 @@ fn pixel_span(pixels: u32, offset: u16, count: u16, cells: u16) -> (u32, u32) {
 // by the renderer identity (including delimiters), never in the terminal grid.
 struct MathSource {
     latex: Box<str>,
-    selected_key: Option<String>,
+    selected_key: String,
 }
 static MATH_SOURCE: OnceLock<Mutex<HashMap<String, MathSource>>> = OnceLock::new();
 
@@ -199,7 +191,7 @@ pub(crate) fn copy_math(text: String) -> String {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Input {
     Image(inline_raster::LocalImage, bool),
-    Math(String),
+    Math(Box<str>),
 }
 
 // Concurrent requests for one layout share a result without holding a mutex
@@ -226,7 +218,7 @@ pub(crate) fn render(
             inline_raster::LocalImage::resolve(source, cwd.unwrap_or(Path::new(".")))?,
             geometry.cached() || kind == "pdf",
         ),
-        "display_math" => Input::Math(source.to_owned()),
+        "display_math" => Input::Math(source.into()),
         _ => return None,
     };
     let key = (input, cols, cell);
@@ -236,18 +228,22 @@ pub(crate) fn render(
         .ok()?
         .get_or_load(&key, || Some((Arc::new(OnceLock::new()), source.len() + 1024)))?;
     slot.get_or_init(|| {
-        if let Input::Image(image, direct) = &key.0 {
-            return Some(media_markers(&image.prepare(cols, cell, *direct)?));
-        }
-        let inline_raster::math::Formula { media, selected_key } =
-            inline_raster::math::display(source, cols, cell)?;
+        let latex = match key.0 {
+            Input::Image(image, direct) => {
+                return Some(media_markers(&image.prepare(cols, cell, direct)?));
+            }
+            Input::Math(latex) => latex,
+        };
+        let media = inline_raster::math::display(&latex, cols, cell)?;
+        let markers = media_markers(&media);
+        let selected_key = media.selected_key?;
         MATH_SOURCE
             .get_or_init(Default::default)
             .lock()
             .ok()?
-            .entry(media.key.clone())
-            .or_insert_with(|| MathSource { latex: Box::from(source), selected_key });
-        Some(media_markers(&media))
+            .entry(media.key)
+            .or_insert(MathSource { latex, selected_key });
+        Some(markers)
     })
     .clone()
 }
@@ -380,10 +376,7 @@ fn draft_math(
     let pixels = inline_raster::math::draft(source, cols, cell)?;
     let [cw, ch] = cell.map(u32::from);
     let area = Rect::new(0, 0, (pixels.width() / cw) as u16, (pixels.height() / ch) as u16);
-    if protocol == crate::pets::ImageProtocol::Sixel {
-        return Placement::draft_sixel(area, &pixels, cell);
-    }
-    Placement::draft_png(area, &pixels)
+    Placement::draft_tile(area, &pixels, cell, protocol)
 }
 
 fn selection_cell(cell: &Cell, style: ratatui::style::Style) -> bool {
@@ -492,8 +485,8 @@ fn scan_with_style(buffer: &mut Buffer, selection: ratatui::style::Style) -> Vec
     {
         for index in selected {
             let placement = &mut result[index];
-            if let Some(key) = sources.get(&placement.key).and_then(|m| m.selected_key.as_ref()) {
-                placement.key.clone_from(key);
+            if let Some(source) = sources.get(&placement.key) {
+                placement.key.clone_from(&source.selected_key);
             }
         }
     }

@@ -33,20 +33,37 @@ pub(crate) fn defer_focus_frame() -> bool {
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn set_active(active: bool) {
     ACTIVE.store(active, Ordering::Relaxed);
-    if !enabled() || !geometry().cached() {
-        return;
+    if enabled() && geometry().cached() {
+        configure_kitty_pane();
     }
+}
+
+// tmux's "on" drops passthrough from hidden panes, including the delete
+// sent just after a window switch. Scope "all" to this graphics pane.
+fn configure_kitty_pane() {
     let Ok(pane) = env::var("TMUX_PANE") else {
         return;
     };
-    let allowed =
-        tmux_output(&["set-option", "-p", "-t", &pane, "allow-passthrough", "all"]).is_some();
-    let limit = tmux_output(&["show-options", "-s", "-v", "input-buffer-size"])
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|s| s.trim().parse::<usize>().ok());
-    let bounded = limit.is_some_and(|n| n >= 32 * 1024 * 1024)
-        || tmux_output(&["set-option", "-s", "input-buffer-size", "33554432"]).is_some();
-    if !allowed || !bounded {
+    // One round trip with the usual buffer size. Never lower a larger limit.
+    const MIN_BUFFER: usize = 32 * 1024 * 1024;
+    let ready = tmux_output(&[
+        "set-option",
+        "-p",
+        "-t",
+        &pane,
+        "allow-passthrough",
+        "all",
+        ";",
+        "show-options",
+        "-sv",
+        "input-buffer-size",
+    ])
+    .is_some_and(|limit| {
+        limit.trim().parse::<usize>().is_ok_and(|size| size >= MIN_BUFFER)
+            || tmux_output(&["set-option", "-s", "input-buffer-size", &MIN_BUFFER.to_string()])
+                .is_some()
+    });
+    if !ready {
         kitty::invalidate_changed_client(None);
     }
 }
@@ -161,7 +178,13 @@ pub(crate) fn probe_query() -> Vec<u8> {
     kitty::probe_query(geometry.kitty)
 }
 pub(crate) fn observe_probe(bytes: &[u8]) -> bool {
-    kitty::observe_probe(bytes, geometry().kitty)
+    let confirmed = kitty::observe_probe(bytes, geometry().kitty);
+    // A TUI started in a background window can first confirm Kitty long
+    // after set_active, as can a session reattached to a new client.
+    if confirmed && enabled() {
+        configure_kitty_pane();
+    }
+    confirmed
 }
 
 fn cell_from_window(size: crossterm::terminal::WindowSize) -> Option<CellSize> {
@@ -182,7 +205,7 @@ fn environment_cell() -> Option<CellSize> {
     inline_raster::valid_cell(cell).then_some(cell)
 }
 
-fn tmux_output(args: &[&str]) -> Option<Vec<u8>> {
+fn tmux_output(args: &[&str]) -> Option<String> {
     // Never inherit stdin: tmux clears O_NONBLOCK on the shared description.
     let mut child = Command::new("tmux")
         .args(args)
@@ -204,7 +227,8 @@ fn tmux_output(args: &[&str]) -> Option<Vec<u8>> {
         }
     }
     let output = child.wait_with_output().ok()?;
-    output.status.success().then_some(output.stdout)
+    output.status.success().then_some(())?;
+    String::from_utf8(output.stdout).ok()
 }
 
 fn tmux_geometry() -> Option<(Geometry, bool)> {
@@ -221,8 +245,7 @@ fn tmux_geometry() -> Option<(Geometry, bool)> {
         "#{status}|#{status-position}|#{client_tty}|#{client_pid}|",
         "#{pane_active}|#{client_flags}|#{allow-passthrough}",
     );
-    let output = tmux_output(&["display-message", "-p", "-t", &pane, FORMAT])?;
-    let text = std::str::from_utf8(&output).ok()?;
+    let text = tmux_output(&["display-message", "-p", "-t", &pane, FORMAT])?;
     let [width, height, support, features, client @ ..] =
         text.trim().split('|').collect_array::<24>()?;
     let cell = [width.parse().ok()?, height.parse().ok()?];

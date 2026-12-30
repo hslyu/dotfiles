@@ -1,6 +1,48 @@
-# Codex 0.180.0 local verification — 2026-12-29
+# Codex 0.180.0 local verification — 2026-12-30
 
-## Rust migration
+## Formula rendering and cache compatibility
+
+Build `39f56b2c237e5189` used four themes, two cell sizes and three widths.
+All 160 formula cache files matched the previous renderer byte for byte. The same check passed
+for 296 image and PDF cache files. With TeX unavailable the new renderer
+reused existing entries. With TeX restored, removing normal or selected
+pixels, corrupting metadata or dropping the selection key rebuilt the
+original files.
+
+The tint comparison covered all 16,777,216 RGB values for normal and
+selected output with the gold palette. Both outputs matched exactly.
+The following medians cover 11 alternating runs of 300 passes each on
+one CPU, including resetting a 792 × 144 grayscale input before each
+pass. They exclude TeX, image encoding and terminal I/O.
+
+| Tint pass | Before | After |
+|---|---:|---:|
+| Normal | 969 µs | 131 µs |
+| Selected | 493 µs | 91 µs |
+
+In an isolated terminal, five mouse drags returned the same LaTeX with
+the original delimiters. Pasting the copied formula into the composer
+produced an identical SIXEL preview. Switching between two Codex windows
+and a text window left only the visible window's placements. At 32 and
+64 MiB, pane setup took one tmux invocation instead of two. A 1 MiB
+input buffer needed a second call to raise the limit to 32 MiB.
+
+## Formula cleanup after a late graphics probe
+
+Start tmux with `allow-passthrough on` and focus events enabled. Resume a
+conversation containing two visible display formulas in a detached window.
+Select that window, confirm Kitty graphics, then switch to a text window.
+Check that the client receives a delete for each placement and that switching
+back restores the same IDs without uploading either image again.
+
+In a private tmux 3.6a server with a simulated WezTerm client, the prior build
+sent zero deletes after a background start. Build `395ae333b4c434a1` sent
+both deletes on all nine switches. The foreground startup case and two more
+switches after attaching a fresh client also passed. The text pane retained
+`allow-passthrough on`. These checks capture terminal output and do not
+measure pixels on a physical Mac display.
+
+## Rust migration — 2026-12-29
 
 The Rust updater applied patch `b9ab8b225b0d5041` to upstream tag
 `rust-v0.180.0`. A fresh application reproduced the source used for the
