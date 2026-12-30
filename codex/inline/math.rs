@@ -116,15 +116,8 @@ pub fn display(source: &str, cols: u16, cell: CellSize) -> Option<Metadata> {
         return None;
     }
     let cache = cache_directory();
-    let colors @ (bg, ink) = theme();
+    let colors = theme();
     let [w, h] = cell;
-    // Keep v3 keys stable, including the original delimiters and the selection colors.
-    let key = |width| {
-        cache_key(format!(
-            "v3:display_math:{width}:({w}, {h}):0.7:#{bg:06x}:#{ink:06x}:('#{:06x}', '#{:06x}'):{source}",
-            SELECTED.0, SELECTED.1
-        ))
-    };
     let selection = |key: &str| cache_key(format!("selected:{key}"));
     let cached = |key: &str| {
         let hit = Metadata::read(&cache, key)?;
@@ -138,15 +131,19 @@ pub fn display(source: &str, cols: u16, cell: CellSize) -> Option<Metadata> {
             && selected.join("media.json").is_file())
         .then_some(hit)
     };
-    let full = key(240);
-    if let Some(hit) = cached(&full).or_else(|| if cols < 240 { cached(&key(cols)) } else { None })
-    {
+    // Only scaled copies depend on the pane width. Hash the LaTeX once.
+    let full = cache_key(format!("math-v4:{cell:?}:{colors:?}:{SELECTED:?}:{source}"));
+    if let Some(hit) = cached(&full) {
+        return Some(hit);
+    }
+    let scaled = cache_key(format!("scaled:{full}:{cols}"));
+    if let Some(hit) = cached(&scaled) {
         return Some(hit);
     }
     let (mut image, fits) = raster(body, cols, cell, 30)?;
     let width = (image.width() / u32::from(w)) as u16;
     let rows = (image.height() / u32::from(h)) as u16;
-    let key = if fits { full } else { key(cols) };
+    let key = if fits { full } else { scaled };
     let selected = Metadata::new(selection(&key), width, rows, cell);
     let mut highlight = image.clone();
     tint(&mut highlight, SELECTED, true);

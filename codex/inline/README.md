@@ -315,6 +315,10 @@ native version.
 
 ## Display math labels and colors
 
+The transcript and composer render each formula at its natural width and
+scale it down only when it exceeds the available space. Use `aligned` with
+`\\` to insert an explicit line break.
+
 Place `\tag{16}` after the expression or `\end{aligned}` to show (16) beside
 the formula. Use `\tag*{A}` to show A without parentheses. Copying the
 formula preserves the original tag.

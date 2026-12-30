@@ -377,14 +377,15 @@ struct Bin {
     index: usize,
 }
 
-fn bucket(rgb: &[u8]) -> usize {
+fn bucket(rgb: &[u8; 3]) -> usize {
     (usize::from(rgb[0] >> 3) << 10) | (usize::from(rgb[1] >> 3) << 5) | usize::from(rgb[2] >> 3)
 }
 
 // Weighted median cut preserves chart/text colors without per-frame quantization.
 fn indexed(image: &RgbImage) -> (Vec<[u8; 3]>, Vec<u8>) {
     let mut histogram = vec![[0_u32; 4]; 32768];
-    for rgb in image.as_raw().chunks_exact(3) {
+    let (pixels, _) = image.as_raw().as_chunks::<3>();
+    for rgb in pixels {
         let entry = &mut histogram[bucket(rgb)];
         entry[0] += u32::from(rgb[0]);
         entry[1] += u32::from(rgb[1]);
@@ -464,7 +465,7 @@ fn indexed(image: &RgbImage) -> (Vec<[u8; 3]>, Vec<u8>) {
             .map(|(i, _)| i as u8)
             .unwrap_or(0);
     }
-    (palette, image.as_raw().chunks_exact(3).map(|rgb| lookup[bucket(rgb)]).collect())
+    (palette, pixels.iter().map(|rgb| lookup[bucket(rgb)]).collect())
 }
 
 impl Raster {

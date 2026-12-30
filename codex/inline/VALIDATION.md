@@ -1,5 +1,24 @@
 # Codex 0.180.0 local verification — 2026-12-30
 
+## Long display formulas
+
+With 88 available columns and 22 × 48 pixel cells, render
+`$$a\xrightarrow{\hspace{12em}}b\xrightarrow{\hspace{12em}}c$$`.
+The arrows and all three letters now fit on one line (67 × 1 cells).
+The old template broke the expression across two lines (61 × 3 cells).
+
+With the old cache still present, a formula with three underbraces went
+from 61 × 7 to 65 × 4 cells. Every width from 65 to 240 reused the same
+normal and selected images with TeX disabled. At 64, 56, 48, 36 and 28
+columns, each scaled image matched its composer preview byte for byte.
+Explicit line breaks, tags, colors, fractions, cases and matrices retained
+identical normal and selected PNGs across four themes and two cell sizes.
+
+In a 92-column terminal, dragging across either end of the formula copied
+all 243 bytes of LaTeX. Pasting it produced a 1430 × 192 pixel preview,
+matching the transcript. Reusing the RGB slice produced byte-identical
+SIXEL output for 380 packets with and without tmux.
+
 ## Formula rendering and cache compatibility
 
 Build `39f56b2c237e5189` used four themes, two cell sizes and three widths.
