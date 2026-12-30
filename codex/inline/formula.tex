@@ -1,5 +1,6 @@
 \documentclass[journal]{IEEEtran}
 \usepackage{amsmath,amssymb}
+\IfFileExists{CJKutf8.sty}{\usepackage{CJKutf8}\AtBeginDocument{\CJK{UTF8}{mj}}}{}
 \IfFileExists{xcolor.sty}{\usepackage{xcolor}}{\usepackage{color}}
 \usepackage[active,tightpage]{preview}
 \setlength\PreviewBorder{1pt}
@@ -11,5 +12,5 @@
 \renewcommand{\tag}{\quad\maketag@@}
 \makeatother
 % Measure at natural width. Rust fits the result to the terminal pane.
-\hbox{$\displaystyle %s$}
+\hbox{$%s$}
 \end{preview}\end{document}

@@ -5,8 +5,9 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 #[path = "inline_kitty.rs"]
 mod kitty;
 pub(crate) use kitty::{filter_probe, set_wake, take_recheck};
@@ -132,29 +133,47 @@ struct MathSource {
 }
 static MATH_SOURCE: OnceLock<Mutex<HashMap<String, MathSource>>> = OnceLock::new();
 
-static MATH_MARKER: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
-    regex_lite::Regex::new("\u{e000}([0-9a-f]{16}):([0-9]{2}):([0-9]{1,3})\u{e001}").unwrap()
-});
+// The key and row are zero-width variation selectors attached to the first cell.
+// One glyph per column, with zero-width breaks on both sides for adjacent prose.
+const SELECTOR: u32 = 0xe0100;
+const HEADER: usize = 3 + 17 * 4; // Start glyph, row and 16 key bytes encoded as selectors.
 
-// An image may extend well beyond the last character of its hidden marker.
-// Select the whole marker even if both drag endpoints are in that extension.
-pub(crate) fn math_hit(line: &str, column: usize) -> Option<std::ops::Range<usize>> {
-    if !line.contains('\u{e000}') {
-        return None;
+fn marker_fields(symbol: &str) -> Option<([u8; 16], u16)> {
+    let mut chars = symbol.strip_prefix('\u{e000}')?.chars();
+    let mut byte = || u8::try_from((chars.next()? as u32).checked_sub(SELECTOR)?).ok();
+    let row = byte()?;
+    let mut key = [0; 16];
+    for b in &mut key {
+        *b = byte()?;
     }
-    let caps = MATH_MARKER.captures(line)?;
-    let marker = caps.get(0)?;
-    let left = unicode_width::UnicodeWidthStr::width(&line[..marker.start()]);
-    let width = caps[3].parse::<usize>().ok()?;
-    if !MATH_SOURCE.get()?.lock().ok()?.contains_key(&caps[1]) {
-        return None;
-    }
-    let edge = if column < left { marker.start() } else { marker.end() };
-    Some(if (left..left + width).contains(&column) {
-        marker.range()
-    } else {
-        edge..edge
+    (row < 30 && chars.next().is_none() && key.iter().all(u8::is_ascii_hexdigit))
+        .then_some((key, row.into()))
+}
+
+fn markers(text: &str) -> impl Iterator<Item = (Range<usize>, [u8; 16], u16, usize)> {
+    let mut cursor = 0;
+    text.match_indices('\u{e000}').filter_map(move |(i, _)| {
+        let (key, row) = marker_fields(text.get(i..i + HEADER)?)?;
+        let rest = &text[i + HEADER..];
+        let tail = rest.trim_start_matches('\u{e001}');
+        let width = 1 + (rest.len() - tail.len()) / '\u{e001}'.len_utf8();
+        let start = text[cursor..i].strip_suffix('\u{200b}').map_or(i, |s| cursor + s.len());
+        cursor = text.len() - tail.strip_prefix('\u{200b}').unwrap_or(tail).len();
+        Some((start..cursor, key, row, width))
     })
+}
+
+pub(crate) fn math_hit(line: &str, column: usize) -> Option<Range<usize>> {
+    let (mut byte, mut left) = (0, 0);
+    for (span, _, _, width) in markers(line) {
+        left += crate::width::display_width(&line[byte..span.start]);
+        if column < left + width {
+            return (column >= left).then_some(span);
+        }
+        left += width;
+        byte = span.end;
+    }
+    None
 }
 
 // Convert only after selection offsets and Markdown styles have been resolved.
@@ -169,20 +188,16 @@ pub(crate) fn copy_math(text: String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     let mut previous = None;
-    for caps in MATH_MARKER.captures_iter(&text) {
-        let key = caps.get(1).unwrap().as_str();
-        let Some(source) = sources.get(key) else {
-            continue;
-        };
-        let marker = caps.get(0).unwrap();
-        let row = caps[2].parse::<usize>().unwrap();
-        let gap = &text[cursor..marker.start()];
+    for (span, key, row, _) in markers(&text) {
+        let Ok(id) = std::str::from_utf8(&key) else { continue };
+        let Some(source) = sources.get(id) else { continue };
+        let gap = &text[cursor..span.start];
         if previous != Some((key, row)) || !gap.trim().is_empty() {
             out.push_str(gap);
             out.push_str(&source.latex);
         }
         previous = Some((key, row + 1));
-        cursor = marker.end();
+        cursor = span.end;
     }
     out.push_str(&text[cursor..]);
     out
@@ -206,19 +221,15 @@ pub(crate) fn render(
     cwd: Option<&Path>,
 ) -> Option<String> {
     enabled().then_some(())?;
-    let cols = width?.saturating_sub(4).min(240);
-    if cols < 28 {
-        return None;
-    }
+    let cols = width?.checked_sub(4)?.min(240) as u16;
     let geometry = geometry();
     let cell = geometry.cell?;
-    let cols = cols as u16;
     let input = match kind {
         "image" | "pdf" => Input::Image(
             inline_raster::LocalImage::resolve(source, cwd.unwrap_or(Path::new(".")))?,
             geometry.cached() || kind == "pdf",
         ),
-        "display_math" => Input::Math(source.into()),
+        "math" if cols > 0 => Input::Math(source.into()),
         _ => return None,
     };
     let key = (input, cols, cell);
@@ -234,7 +245,7 @@ pub(crate) fn render(
             }
             Input::Math(latex) => latex,
         };
-        let media = inline_raster::math::display(&latex, cols, cell)?;
+        let media = inline_raster::math::render(&latex, cols, cell)?;
         let markers = media_markers(&media);
         let selected_key = media.selected_key?;
         MATH_SOURCE
@@ -285,15 +296,20 @@ pub(crate) fn clip_viewports(viewports: &mut Vec<Placement>, overlay: Rect) {
 }
 
 fn media_markers(media: &Media) -> String {
-    use std::fmt::Write as _;
-    // Two three-byte delimiters, the ASCII payload and a line break.
-    let mut out = String::with_capacity(usize::from(media.rows) * (media.key.len() + 14));
-    for row in 0..media.rows {
-        if row != 0 {
-            out.push('\n');
-        }
-        write!(out, "\u{e000}{}:{row:02}:{}\u{e001}", media.key, media.cols)
-            .expect("write marker to String");
+    let selector = |byte: u8| char::from_u32(SELECTOR + u32::from(byte)).unwrap();
+    let row_bytes = HEADER + 3 * usize::from(media.cols) + 4; // Padding, two breaks and newline.
+    let mut out = String::with_capacity(row_bytes * usize::from(media.rows));
+    out.push_str("\u{200b}\u{e000}");
+    out.push(selector(0));
+    let suffix = out.len();
+    out.extend(media.key.bytes().map(selector));
+    out.extend(std::iter::repeat_n('\u{e001}', usize::from(media.cols - 1)));
+    out.push('\u{200b}');
+    let suffix = suffix..out.len();
+    for row in 1..media.rows {
+        out.push_str("\n\u{200b}\u{e000}");
+        out.push(selector(row as u8));
+        out.extend_from_within(suffix.clone());
     }
     out
 }
@@ -394,69 +410,33 @@ pub(crate) fn prepare(buffer: &mut Buffer) -> Vec<Placement> {
     scan_with_style(buffer, crate::style::selection_style())
 }
 
-// A marker contains a fixed-width hex key, a row and one to three width digits.
-// Only single-byte cells are valid here, so byte offsets equal terminal offsets.
-fn marker_fields<'a>(cells: &[Cell], bytes: &'a mut [u8; 23]) -> Option<(&'a str, u16, u16)> {
-    if !(21..=23).contains(&cells.len()) {
-        return None;
-    }
-    for (byte, cell) in bytes.iter_mut().zip(cells) {
-        let [value] = cell.symbol().as_bytes() else { return None };
-        *byte = *value;
-    }
-    if bytes[16] != b':' || bytes[19] != b':' || !bytes[..16].iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes[..cells.len()]).ok()?;
-    let row = text[17..19].parse().ok()?;
-    let cols = text[20..].parse().ok()?;
-    (row < 30 && (1..=240).contains(&cols)).then_some((&text[..16], row, cols))
-}
-
 fn scan_with_style(buffer: &mut Buffer, selection: ratatui::style::Style) -> Vec<Placement> {
     let area = buffer.area;
     let mut result: Vec<Placement> = Vec::new();
     // Ratatui already reserves continuation cells for wide glyphs. Measuring
     // concatenated symbols counts those cells twice, shifting the next pane.
-    let mut marker = [0; 23];
     let mut selected = Vec::new();
     for (offset, row) in buffer.content.chunks_exact_mut(usize::from(area.width)).enumerate() {
         let y = area.y + offset as u16;
         let mut cursor = 0;
-        while let Some(delta) = row[cursor..].iter().position(|cell| cell.symbol() == "\u{e000}") {
+        while let Some(delta) =
+            row[cursor..].iter().position(|c| c.symbol().starts_with('\u{e000}'))
+        {
             let start = cursor + delta;
             cursor = start + 1;
-            // Only inspect the bounded ASCII payload emitted by media_markers.
-            let Some(len) =
-                row[cursor..].iter().take(24).position(|cell| cell.symbol() == "\u{e001}")
-            else {
-                continue;
-            };
-            let Some((key, top, cols)) = marker_fields(&row[cursor..cursor + len], &mut marker)
-            else {
-                continue;
-            };
+            let Some((key, top)) = marker_fields(row[start].symbol()) else { continue };
+            cursor += row[cursor..].iter().take_while(|c| c.symbol() == "\u{e001}").count();
             let x = area.x + start as u16;
-            let width = cols.min(area.right() - x);
-            // Mouse drags reverse glyphs. Themed block selection paints a fill.
-            let marker_end = start + len + 2;
-            let highlighted = row[start..marker_end].iter().any(|c| selection_cell(c, selection));
-            if highlighted
-                && row
-                    .get(marker_end)
-                    .is_some_and(|c| c.symbol() == " " && selection_cell(c, selection))
-            {
-                row[marker_end].reset();
-            }
-            cursor = marker_end.max(start + usize::from(width));
+            let width = (cursor - start) as u16;
+            let highlighted = row[start..cursor].iter().any(|c| selection_cell(c, selection));
             for cell in &mut row[start..cursor] {
                 cell.reset();
             }
-            let index = if let Some(index) = result.iter().rposition(|previous| {
+            let index = if top > 0 && let Some(index) = result.iter().rposition(|previous| {
                 previous.area.x == x
                     && previous.area.bottom() == y
                     && previous.area.width == width
-                    && previous.key == key
+                    && previous.key.as_bytes() == key
                     && matches!(
                         previous.source,
                         Source::Cells { left: 0, top: first } if first + previous.area.height == top
@@ -466,7 +446,7 @@ fn scan_with_style(buffer: &mut Buffer, selection: ratatui::style::Style) -> Vec
                 index
             } else {
                 result.push(Placement {
-                    key: key.to_owned(),
+                    key: String::from_utf8(key.to_vec()).expect("validated hex key"),
                     area: Rect::new(x, y, width, 1),
                     source: Source::Cells { left: 0, top },
                     kind: PlacementKind::Transcript,

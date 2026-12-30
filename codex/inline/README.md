@@ -37,7 +37,7 @@ available as `codex-native`.
 Git, Rust 1.88+ and Cargo (`rustup`), Node.js 20+, npm and native build tools
 (a C/C++ compiler, CMake and pkg-config) are required for a fresh build.
 The updater installs the Rust toolchain required by the Codex source when needed.
-Display math requires `pdflatex` with `IEEEtran`, `amsmath`, `amssymb`,
+Math rendering requires `pdflatex` with `IEEEtran`, `amsmath`, `amssymb`,
 `xcolor` (or basic `color`) and `preview`, plus `pdftoppm`. On Ubuntu install
 the optional dependencies with
 
@@ -45,7 +45,7 @@ the optional dependencies with
 sudo apt-get install texlive-latex-extra texlive-publishers poppler-utils
 ```
 
-Missing math dependencies leave the upstream text-math fallback available.
+Korean in `\text{…}` uses CJKutf8 and the UHC mj fonts. Failed renders fall back to text.
 Restart Codex after an update.
 
 The launcher and updater share `../Cargo.toml` and a checked-in lockfile.
@@ -316,11 +316,11 @@ and shared history support before starting. Use `codex-update --no-upgrade` to
 retry the currently installed npm version. `codex-native` always runs that
 native version.
 
-## Display math labels and colors
+## Inline and display math
 
-The transcript and composer render each formula at its natural width and
-scale it down only when it exceeds the available space. Use `aligned` with
-`\\` to insert an explicit line break.
+Inline formulas in `$…$` or `\(…\)` fit one transcript row. Use `$$…$$` or
+`\[…\]` on separate lines for larger formulas. Both the transcript and
+composer scale formulas to fit. Use `aligned` with `\\` to break lines.
 
 Place `\tag{16}` after the expression or `\end{aligned}` to show (16) beside
 the formula. Use `\tag*{A}` to show A without parentheses. Copying the
@@ -338,10 +338,10 @@ to `gold`. Each palette has its own math cache. Resizing a pane reuses
 the full-size formula whenever it fits. Narrower panes cache a scaled
 copy separately.
 
-## Copying display math
+## Copying math
 
 Drag across any part of a rendered formula in the transcript to copy the
-original LaTeX, including its `$$…$$` or `\[…\]` delimiters. Selecting several
+original LaTeX with its delimiters. Selecting several
 rows of one formula copies it once. The entire visible formula switches to
 dark text on a light background until the selection clears. Use the ordinary
 Codex selection gesture.
@@ -434,7 +434,7 @@ Pass `--launchers-only` before the host name to keep its active patched build.
   graphics support once and uploads the visible images to that client.
   Scrolling moves existing formula placements without clearing them first.
   Other clients use native SIXEL. All tmux queries have null stdin and timeouts.
-- `math.rs` prepares missing display formulas and drafts from `formula.tex`.
+- `math.rs` prepares uncached formulas and drafts from `formula.tex`.
   It reuses existing cache keys and checks both regular and selected images.
   Cache hits skip TeX and Poppler.
 - `sidebar_pdf.rs` renders PDF pages with Poppler and uses the existing inline

@@ -40,7 +40,8 @@ fn raster(source: &str, cols: u16, cell: CellSize, rows: u32) -> Option<(RgbImag
     }
     let tmp = tempfile::Builder::new().prefix("codex-math-").tempdir().ok()?;
     let dir = tmp.path();
-    fs::write(dir.join("math.tex"), TEMPLATE.replace("%s", source)).ok()?;
+    let style = if rows == 1 { r"\textstyle" } else { r"\displaystyle" };
+    fs::write(dir.join("math.tex"), TEMPLATE.replace("%s", &format!("{style} {source}"))).ok()?;
     let run = |name: &str, args: &[&str]| {
         let mut cmd = Command::new(name);
         cmd.args(args)
@@ -107,11 +108,12 @@ pub fn draft(source: &str, cols: u16, cell: CellSize) -> Option<RgbImage> {
     Some(image)
 }
 
-pub fn display(source: &str, cols: u16, cell: CellSize) -> Option<Metadata> {
-    let body = source
-        .strip_prefix("$$")
-        .and_then(|s| s.strip_suffix("$$"))
-        .or_else(|| source.strip_prefix(r"\[")?.strip_suffix(r"\]"))?;
+pub fn render(source: &str, cols: u16, cell: CellSize) -> Option<Metadata> {
+    let (body, rows) = [("$$", "$$", 30), (r"\[", r"\]", 30), (r"\(", r"\)", 1), ("$", "$", 1)]
+        .into_iter()
+        .find_map(|(open, close, rows)| {
+            Some((source.strip_prefix(open)?.strip_suffix(close)?, rows))
+        })?;
     if !allowed(body) {
         return None;
     }
@@ -140,7 +142,7 @@ pub fn display(source: &str, cols: u16, cell: CellSize) -> Option<Metadata> {
     if let Some(hit) = cached(&scaled) {
         return Some(hit);
     }
-    let (mut image, fits) = raster(body, cols, cell, 30)?;
+    let (mut image, fits) = raster(body, cols, cell, rows)?;
     let width = (image.width() / u32::from(w)) as u16;
     let rows = (image.height() / u32::from(h)) as u16;
     let key = if fits { full } else { scaled };

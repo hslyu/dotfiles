@@ -1,4 +1,4 @@
-//! Display math, image links and selection in the transcript.
+//! Math, image links and selection in the transcript.
 use super::{Patch, Result};
 
 pub(super) fn markdown(p: &mut Patch) -> Result<()> {
@@ -38,13 +38,11 @@ pub(super) fn markdown(p: &mut Patch) -> Result<()> {
                 .find(|i| *i >= MAX_MATH_BYTES)
                 .unwrap_or(body.len());"# =>
             "            let limit = body.ceil_char_boundary(MAX_MATH_BYTES);";
+        change math, "next.is_some_and(char::is_alphanumeric)" =>
+            "next.is_some_and(|ch| ch.is_ascii_alphanumeric())";
         change math, "                render::render(formula, mode).filter(|math| {" =>
-            r#"                let image = if mode == MathMode::Display {
-                    crate::inline_media::render("display_math", &input[span.clone()], width, cwd)
-                } else {
-                    None
-                };
-                image.map(|text| render::RenderedMath { text, required_width: None })
+            r#"                crate::inline_media::render("math", &input[span.clone()], width, cwd)
+                    .map(|text| render::RenderedMath { text, required_width: None })
                     .or_else(|| render::render(formula, mode)).filter(|math| {"#;
         before math, r#"        result
     }
