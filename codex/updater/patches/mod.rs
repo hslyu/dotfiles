@@ -22,6 +22,7 @@ const ASSETS: &[(&str, &str)] = &[
     ("app/account_switch.rs", include_str!("../../inline/account_switch.rs")),
     ("app/ropen.rs", include_str!("../../inline/ropen.rs")),
     ("chatwidget/model_steps.rs", include_str!("../../inline/model_steps.rs")),
+    ("chatwidget/model_steps/astra.rs", include_str!("../../astra.rs")),
     ("frame_output.rs", include_str!("../../inline/frame_output.rs")),
     ("inline_diff.rs", include_str!("../../inline/inline_diff.rs")),
     ("inline_kitty.rs", include_str!("../../inline/inline_kitty.rs")),

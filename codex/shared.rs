@@ -1,4 +1,6 @@
-//! The launcher and updater must accept the same cached releases.
+//! Shared model selection and release checks.
+pub mod astra;
+
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{

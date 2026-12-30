@@ -1,5 +1,24 @@
 # Codex 0.180.0 local verification — 2026-12-30
 
+## Astra shortcut boundaries
+
+In isolated tmux sessions, a local Responses fixture confirmed the requested
+model and effort in both main and side chats. From Astra 6.3 Low, `Alt+,`
+selected Astra 6.2 Max. `Alt+.` reversed that step. Three more presses at
+Astra 6.3 Max kept the same model and effort. The shared config stayed
+byte-for-byte identical.
+
+A synthetic catalog placed Sol between Astra versions and included Astra
+6.10, a hidden 6.11, and models with only Ultra or Persistent. The shortcuts
+reached 6.10 and stopped there. The picker retained its original order.
+All 32 focused TUI tests passed in a temporary source tree with the upstream
+test fixtures adapted for the local terminal, history and preview interfaces.
+
+An isolated Rust benchmark counted allocations in `adjacent_model_step`
+for both directions from each visible model in an 11-entry catalog.
+Borrowing presets reduced the mean from 212.7 to 10.6 allocations per lookup.
+This measurement excludes key dispatch, rendering and network requests.
+
 ## Long display formulas
 
 With 88 available columns and 22 × 48 pixel cells, render

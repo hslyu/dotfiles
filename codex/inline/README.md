@@ -143,13 +143,16 @@ Side chats support models with Standard access and exclude Persistent mode.
 * Use `/model gpt-6.2-sol --reasoning=low` to set both when the model is available.
 * Use `/model --reasoning=medium` to keep the current model.
 
-In both the main and side chats, `Alt+.` increases reasoning one level at a
-time. At the highest shortcut level it selects the next model in `/model`
-order at its lowest level. `Alt+,` reverses those steps. For example, if the
-next model offers Low, pressing `Alt+.` at Max selects that model at Low,
-and pressing `Alt+,` returns to Max on the previous model. The shortcuts
-stop at the ends of the list and skip Ultra and Persistent. Use the picker
-to select Ultra. Each change applies to the focused conversation.
+In main and side chats, `Alt+.` raises reasoning one level and `Alt+,` lowers
+it. On Mac, use Option for Alt. Raising past a model's highest shortcut
+level selects the next model at its lowest level. The shortcuts follow
+`/model` order for non-Astra models, then step through Astra versions from
+oldest to newest. The menu keeps its usual order.
+
+For example, `Option+,` at Astra 6.3 Low selects Astra 6.2 Max, and
+`Option+.` takes you back to Astra 6.3 Low. If 6.3 is the newest available
+Astra, `Option+.` at Max stays there. Shortcuts skip Ultra and Persistent
+and affect only the focused conversation. Use the picker to select Ultra.
 
 A new side chat normally inherits the main conversation's model and effort.
 `/side <question>` sends the question immediately. Changes made afterward
@@ -408,8 +411,8 @@ Pass `--launchers-only` before the host name to keep its active patched build.
   match count before writing to the temporary checkout.
 - `../updater/patches/documents.rs` adds events ahead of the existing document
   handler and offline filter. Upstream bindings and guards stay intact.
-- `model_steps.rs` keeps the picker and keyboard shortcuts in the same order.
-  Changing the reasoning level within a model reads the current catalog in place.
+- `model_steps.rs` checks shortcut eligibility against the current catalog.
+  It shares the Astra version parser in `../astra.rs` with the launcher.
 - `../launcher/src/history.rs` streams related table rows and checks destination threads by ID.
   Rollouts are staged before the write lock and checked again before publication.
 - `frame_output.rs` buffers complete loading/reflow frames, including cursor

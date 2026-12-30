@@ -1,4 +1,5 @@
 use crate::read_json;
+use codex_local::astra;
 use std::{fs, path::Path};
 
 // Keep related flags and their short forms together.
@@ -161,20 +162,7 @@ impl Mode {
 }
 
 fn latest_astra<'a>(catalog: &'a serde_json::Value, fallback: &'a str, effort: &str) -> &'a str {
-    fn version(slug: &str) -> Option<Vec<u32>> {
-        let mut parts = slug
-            .strip_prefix("gpt-")?
-            .strip_suffix("-astra")?
-            .split('.')
-            .map(str::parse)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        while parts.last() == Some(&0) {
-            parts.pop();
-        }
-        Some(parts)
-    }
-    if version(fallback).is_none() {
+    if astra::version(fallback).is_none() {
         return fallback;
     }
     catalog["models"]
@@ -190,7 +178,7 @@ fn latest_astra<'a>(catalog: &'a serde_json::Value, fallback: &'a str, effort: &
         })
         .filter_map(|model| {
             let slug = model["slug"].as_str()?;
-            Some((version(slug)?, slug))
+            Some((astra::version(slug)?, slug))
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map_or(fallback, |(_, slug)| slug)
