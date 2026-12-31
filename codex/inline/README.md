@@ -250,6 +250,14 @@ This avoids repeated transcript wrapping and intermediate frames during the
 slide. Local terminals retain the configured animation preference. Mouse
 selection, wheel events, and other animations use their existing behavior.
 
+Several WezTerm clients can share cached graphics in one tmux session
+when the whole window fits each client and all clients answer the Kitty
+probe. The clients can use different font sizes. Scrolling the main chat
+or a side chat reuses the uploaded pixels even when the images change
+order. Attaching or detaching a client triggers a new capability check.
+Mixed terminals and cropped windows keep the native SIXEL fallback.
+Codex skips unchanged SIXEL images when the other chat scrolls.
+
 When another app takes focus, the active tmux pane keeps its WezTerm
 formulas and images. Idle placement refreshes pause until focus returns.
 Switching tmux windows or panes still clears the old pane's placements.

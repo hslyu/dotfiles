@@ -57,58 +57,60 @@ impl Painter {
         placements: &mut Vec<Placement>,
         geometry: Geometry,
         redraw: bool,
+        retained: impl Fn(&Placement) -> bool,
     ) -> PreparedPaint {
         if let Some(context) = geometry.kitty.filter(|_| geometry.cached()) {
             if !self.kitty.needs_refresh(context) && !redraw {
-                return PreparedPaint::Native(Vec::new());
+                return PreparedPaint::Native { slices: Vec::new(), stale: Vec::new() };
             }
-            // Only moving text/graphics needs retirement. Replacing the same
-            // Kitty placement is atomic and must not expose an empty image.
-            let retired = if redraw && context.visible {
-                self.kitty.retire(context, placements)
-            } else {
-                Vec::new()
-            };
-            let packet = self.kitty.frame(&self.cache, placements, context);
+            let (retired, packet) = self.kitty.frame(&self.cache, placements, context);
             return PreparedPaint::Cached { retired, packet, visible: context.visible, redraw };
         }
         if !redraw {
-            return PreparedPaint::Native(Vec::new());
+            return PreparedPaint::Native { slices: Vec::new(), stale: Vec::new() };
         }
         let mut slices = Vec::with_capacity(placements.len());
         placements.retain(|p| {
+            // Replacing a SIXEL starts by erasing the old layer. Keep a
+            // stationary pane intact while another pane scrolls.
+            if retained(p) {
+                return true;
+            }
             let Some(packet) = self.packet(p, geometry) else {
                 return false;
             };
             slices.push((p.area, packet));
             true
         });
-        PreparedPaint::Native(slices)
+        let mut stale = Vec::new();
+        self.kitty.discard(&mut stale);
+        PreparedPaint::Native { slices, stale }
     }
 }
 
 static PAINTER: OnceLock<Mutex<Painter>> = OnceLock::new();
 pub(crate) enum PreparedPaint {
-    Native(Vec<(Rect, Arc<[u8]>)>),
+    Native { slices: Vec<(Rect, Arc<[u8]>)>, stale: Vec<u8> },
     Cached { retired: Vec<u8>, packet: Vec<u8>, visible: bool, redraw: bool },
 }
 pub(crate) fn prepare_paint(
     placements: &mut Vec<Placement>,
     geometry: Option<Geometry>,
     redraw: bool,
+    retained: impl Fn(&Placement) -> bool,
 ) -> PreparedPaint {
     // Keep the original vector and remove only placements that failed to paint.
     let Some(geometry) = geometry.filter(|g| !g.awaiting_identity && enabled()) else {
         if redraw {
             placements.clear();
         }
-        return PreparedPaint::Native(Vec::new());
+        return PreparedPaint::Native { slices: Vec::new(), stale: Vec::new() };
     };
     PAINTER
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .prepare(placements, geometry, redraw)
+        .prepare(placements, geometry, redraw, retained)
 }
 
 pub(crate) fn rows_changed(before: &Buffer, after: &Buffer, media: &[Placement]) -> bool {
@@ -162,7 +164,7 @@ pub(crate) fn dirty_exposed(buffer: &mut Buffer, previous: &[Placement], next: &
 impl PreparedPaint {
     pub(crate) fn is_empty(&self) -> bool {
         match self {
-            Self::Native(slices) => slices.is_empty(),
+            Self::Native { slices, stale } => slices.is_empty() && stale.is_empty(),
             Self::Cached { retired, packet, .. } => retired.is_empty() && packet.is_empty(),
         }
     }
@@ -180,7 +182,7 @@ impl PreparedPaint {
     ) -> io::Result<()> {
         let mut output = Vec::new();
         match self {
-            Self::Native(slices) => {
+            Self::Native { slices, stale } => {
                 for (area, packet) in slices {
                     // An ordinary cell write retires the previous tmux SIXEL layer.
                     let (row, col) = (area.y + 1, area.x + 1);
@@ -189,6 +191,7 @@ impl PreparedPaint {
                     output.extend_from_slice(b"\x1b8");
                 }
                 draw_text(&mut output)?;
+                output.extend_from_slice(stale);
             }
             Self::Cached { retired, packet, visible, redraw } => {
                 // Hidden panes may delete their IDs, but must not change

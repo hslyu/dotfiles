@@ -1,5 +1,37 @@
 # Codex 0.180.0 local verification — 2026-12-30
 
+## Scrolling with two WezTerm clients — 2026-12-31
+
+A private tmux 3.6a session used two simulated WezTerm clients at 172 × 39
+and 190 × 45 cells, with 22 × 48 and 20 × 44 pixels per cell. A local
+provider displayed a formula in the main chat and a chart in the side chat.
+After both images loaded, each chat received 12 alternating wheel events.
+The table counts bytes sent by tmux to the 172-column client, including text.
+
+| Scrolled chat | Before | After |
+|---|---:|---:|
+| Main | 5,132,901 | 20,160 |
+| Side | 4,643,292 | 15,030 |
+
+Both clients kept the same image and placement IDs. Neither received
+uploads, deletions or SIXEL during scrolling. Only the scrolled image
+changed position. A single WezTerm client also passed. With one missing
+probe reply or forced SIXEL, Codex sent only the moving image to tmux.
+tmux can still redraw other native SIXEL layers. These checks measure the
+terminal stream and do not test macOS display timing.
+
+A separate Rust benchmark measured preparation of a one-row scroll with
+cached images. It compared the first flicker fix with the optimized version
+that reuses formatted placement commands. Each value is the median of 11
+alternating runs pinned to one CPU. It excludes text layout and terminal I/O.
+
+| Visible placements | First fix | Optimized |
+|---|---:|---:|
+| 2 | 699 ns | 202 ns |
+| 8 | 2,705 ns | 716 ns |
+| 32 | 13,415 ns | 2,701 ns |
+| 128 | 88,302 ns | 10,992 ns |
+
 ## Astra shortcut boundaries
 
 In isolated tmux sessions, a local Responses fixture confirmed the requested

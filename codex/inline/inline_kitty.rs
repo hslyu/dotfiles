@@ -1,9 +1,11 @@
 //! Client-side image storage. Only placement commands cross SSH on warm frames.
-use super::{Media, Placement, Source, pixel_span};
+use super::{Media, Placement, PlacementKind, Source, pixel_span};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use std::collections::{HashMap, HashSet};
+use itertools::Itertools;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
@@ -23,6 +25,7 @@ static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Context {
     pub client: u64,
+    clients: usize,
     pub x: u16,
     pub y: u16,
     pub width: u16,
@@ -31,62 +34,73 @@ pub(super) struct Context {
 }
 
 impl Context {
-    // Fail closed for ambiguous client coordinates (multiple clients, zoomed
-    // viewports, linked windows, or disabled passthrough). Native SIXEL remains
-    // available in those cases. pane_top already includes a top pane border.
-    pub(super) fn parse(fields: &[&str]) -> Option<(Self, bool)> {
-        let ([term_type, attached, linked, active, in_mode], fields) =
-            fields.split_first_chunk()?;
+    // tmux broadcasts passthrough packets. Every viewer must see the whole
+    // window at the same origin, even when the outer terminals differ in size.
+    pub(super) fn parse<'a>(
+        fields: &[&str],
+        clients: impl Iterator<Item = &'a str>,
+    ) -> Option<(Self, bool, [u16; 2])> {
+        let ([attached, linked, active, in_mode], fields) = fields.split_first_chunk()?;
         let ([left, top, pw, ph], fields) = fields.split_first_chunk()?;
-        let ([ww, wh, cw, ch], fields) = fields.split_first_chunk()?;
-        let ([status, status_position, tty, pid], fields) = fields.split_first_chunk()?;
-        let [pane_active, client_flags, passthrough] = fields else { return None };
-        // tmux already queried the attached terminal's identity, even when
-        // SSH advertises TERM=xterm-256color. A second XTVERSION reply can reach
-        // the pane as keyboard input.
-        if (*term_type != "WezTerm" && !term_type.starts_with("WezTerm "))
-            || *attached != "1"
-            || *linked != "0"
-            || !matches!(*passthrough, "on" | "all")
-        {
+        let [ww, wh, status, status_position, pane_active, passthrough] = fields else {
+            return None;
+        };
+        if *linked != "0" || !matches!(*passthrough, "on" | "all") {
             return None;
         }
         let number = |text: &str| text.parse::<u16>().ok();
-        let (ww, wh, cw, ch) = (number(ww)?, number(wh)?, number(cw)?, number(ch)?);
+        let (ww, wh) = (number(ww)?, number(wh)?);
         let status_rows = match *status {
             "off" | "0" => 0,
             "on" => 1,
             s => number(s)?,
         };
-        if ww != cw || wh.checked_add(status_rows)? != ch {
-            return None;
-        }
         let x = number(left)?;
-        let y =
-            number(top)?.checked_add(if *status_position == "top" { status_rows } else { 0 })?;
+        let top = number(top)?;
         let width = number(pw)?;
         let height = number(ph)?;
-        if x.checked_add(width)? > cw
-            || y.checked_add(height)? > ch
-            || tty.is_empty()
-            || pid.is_empty()
-        {
+        if x.checked_add(width)? > ww || top.checked_add(height)? > wh {
             return None;
         }
+        let y = top.checked_add(if *status_position == "top" { status_rows } else { 0 })?;
+        let mut ids = Vec::new();
+        let mut focused = false;
+        let mut cell = [0, 0];
+        for line in clients {
+            let [term, cw, ch, tty, pid, flags, px, py] = line.split('|').collect_array()?;
+            let size = [number(px)?, number(py)?];
+            if (term != "WezTerm" && !term.starts_with("WezTerm "))
+                || number(cw)? < ww
+                || number(ch)? < wh.checked_add(status_rows)?
+                || tty.is_empty()
+                || pid.is_empty()
+                || !crate::inline_raster::valid_cell(size)
+                || flags.split(',').any(|f| matches!(f, "read-only" | "control"))
+            {
+                return None;
+            }
+            ids.push((tty, pid));
+            focused |= flags.split(',').any(|flag| flag == "focused");
+            // Use one stable raster size. Kitty scales it to the requested
+            // cell rectangle on each viewer, independently of keyboard focus.
+            cell = cell.max(size);
+        }
+        if ids.is_empty() || ids.len() != attached.parse::<usize>().ok()? {
+            return None;
+        }
+        ids.sort_unstable();
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        (tty, pid).hash(&mut hash);
-        // An obscuring macOS window changes keyboard focus, not the pane's
-        // location or visibility. Keep focus out of the placement cache key.
-        let focused = client_flags.split(',').any(|flag| flag == "focused");
+        ids.hash(&mut hash);
         let context = Self {
             client: hash.finish().max(1),
+            clients: ids.len(),
             x,
             y,
             width,
             height,
             visible: *active == "1" && *in_mode == "0" && *pane_active == "1",
         };
-        Some((context, focused))
+        Some((context, focused, cell))
     }
 
     pub(super) fn confirmed(self) -> bool {
@@ -112,7 +126,9 @@ pub(super) fn probe_query(context: Option<Context>) -> Vec<u8> {
 
 pub(super) fn observe_probe(buffer: &[u8], context: Option<Context>) -> bool {
     let Some(context) = context else { return false };
-    if !probe_responses(buffer).any(|(_, _, success)| success) {
+    // Wait for every attached terminal. Returning after the first reply
+    // can leak a second APC into the composer and strand a SIXEL-only viewer.
+    if probe_responses(buffer).filter(|&(_, _, success)| success).count() < context.clients {
         return false;
     }
     if PROBED_CLIENT.load(Ordering::Relaxed) != context.client {
@@ -260,6 +276,9 @@ struct Asset {
     age: u64,
     size: [u32; 2],
     direct: bool,
+    // Kitty numbers placements per image. Map each slot to its frame index
+    // so scrolling another column cannot renumber it.
+    slots: Vec<usize>,
 }
 impl Asset {
     fn crop(&self, placement: &Placement) -> Option<[u32; 4]> {
@@ -293,13 +312,25 @@ impl Asset {
     }
 }
 
+struct Placed {
+    id: u32,
+    slot: u32,
+    image: Placement,
+    // The Kitty command after the cursor position in Cache::display.
+    command: Range<usize>,
+}
+
+fn position(output: &mut Vec<u8>, context: Context, p: &Placement) {
+    let row = context.y + p.area.y + 1;
+    let col = context.x + p.area.x + 1;
+    write!(output, "{TMUX}{ESC}7{ESC}[{row};{col}H").expect("write to Vec");
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     client: u64,
     assets: HashMap<String, Asset>,
-    // The position in this vector is the Kitty slot minus one. Keep a hole
-    // for a failed upload so later images retain their original slot IDs.
-    placements: Vec<Option<(u32, Placement)>>,
+    placements: Vec<Placed>,
     // Placement commands only. Replaying an idle frame must never re-upload
     // pixels or repeat a deletion from a previous frame.
     display: Vec<u8>,
@@ -327,44 +358,24 @@ impl Cache {
         REFRESH.swap(false, Ordering::Relaxed) || self.context != Some(context)
     }
 
-    pub(super) fn retire(&self, context: Context, next: &[Placement]) -> Vec<u8> {
-        let mut output = Vec::new();
-        if context.client == self.client {
-            // Remove images before tmux applies text insert/delete/scroll
-            // operations. WezTerm's recorded placement rows do not follow all
-            // of those cell moves, leaving orphaned image strips otherwise.
-            let mut retired = HashSet::new();
-            for (index, slot) in self.placements.iter().enumerate() {
-                let Some((id, old)) = slot else { continue };
-                let fixed = self.context == Some(context)
-                    && next.get(index).is_some_and(|new| old.can_replace(new));
-                if !fixed && retired.insert(*id) {
-                    delete(&mut output, *id, None, false);
-                }
-            }
-        }
-        output
-    }
-
     fn upload(&mut self, directory: &Path, p: &Placement, output: &mut Vec<u8>) -> Option<()> {
         let key = p.key.as_str();
         let data;
-        let (meta, direct, (width, height), image) =
-            if let super::PlacementKind::Draft(png) = &p.kind {
-                let Source::Pixels([_, _, w, h]) = p.source else {
-                    return None;
-                };
-                (None, false, (w, h), png.as_ref())
-            } else {
-                let meta = Media::read(directory, key)?;
-                let (path, direct) = meta.image_path(directory);
-                if path.metadata().ok()?.len() > 32_000_000 {
-                    return None;
-                }
-                let size = image::image_dimensions(&path).ok()?;
-                data = std::fs::read(path).ok()?;
-                (Some(meta), direct, size, data.as_slice())
+        let (meta, direct, (width, height), image) = if let PlacementKind::Draft(png) = &p.kind {
+            let Source::Pixels([_, _, w, h]) = p.source else {
+                return None;
             };
+            (None, false, (w, h), png.as_ref())
+        } else {
+            let meta = Media::read(directory, key)?;
+            let (path, direct) = meta.image_path(directory);
+            if path.metadata().ok()?.len() > 32_000_000 {
+                return None;
+            }
+            let size = image::image_dimensions(&path).ok()?;
+            data = std::fs::read(path).ok()?;
+            (Some(meta), direct, size, data.as_slice())
+        };
         let bytes = width as usize * height as usize * 4;
         if bytes > BUDGET {
             return None;
@@ -385,7 +396,15 @@ impl Cache {
         self.bytes += bytes;
         self.assets.insert(
             key.into(),
-            Asset { id, meta, bytes, age: self.age, size: [width, height], direct },
+            Asset {
+                id,
+                meta,
+                bytes,
+                age: self.age,
+                size: [width, height],
+                direct,
+                slots: Vec::new(),
+            },
         );
         Some(())
     }
@@ -395,9 +414,9 @@ impl Cache {
         directory: &Path,
         p: &Placement,
         context: Context,
-        slot: u32,
+        index: usize,
         output: &mut Vec<u8>,
-    ) -> Option<u32> {
+    ) -> Option<Placed> {
         let area = p.area;
         if area.right() > context.width || area.bottom() > context.height {
             return None;
@@ -410,39 +429,84 @@ impl Cache {
             }
         };
         let [x, y, w, h] = asset.crop(p)?;
-        asset.age = self.age;
+        if asset.age != self.age {
+            asset.age = self.age;
+            asset.slots.clear();
+        }
+        asset.slots.push(index);
+        let slot = asset.slots.len() as u32;
         let id = asset.id;
         // The cursor and graphics command must share client coordinates.
+        position(&mut self.display, context, p);
+        let start = self.display.len();
         write!(self.display,
-            "{TMUX}{ESC}7{ESC}[{};{}H{ESC}_Ga=p,i={id},p={slot},q=2,x={x},y={y},w={w},h={h},c={},r={},C=1{ESC}\\{ESC}8{END}",
-            context.y + area.y + 1, context.x + area.x + 1, area.width, area.height,
+            "{ESC}_Ga=p,i={id},p={slot},q=2,x={x},y={y},w={w},h={h},c={},r={},C=1{ESC}\\{ESC}8{END}",
+            area.width, area.height,
         ).expect("write to Vec");
-        Some(id)
+        Some(Placed { id, slot, image: p.clone(), command: start..self.display.len() })
     }
 
+    // Scrolling often changes only the cursor coordinates. Reuse the crop,
+    // IDs and formatted graphics commands, including any stationary column.
+    fn scroll(&mut self, context: Context, media: &[Placement]) -> Option<Vec<u8>> {
+        if self.placements.len() != media.len() {
+            return None;
+        }
+        let mut moved = false;
+        for (placed, p) in self.placements.iter().zip(media) {
+            let old = &placed.image;
+            if old == p {
+                continue;
+            }
+            if p.kind != PlacementKind::Transcript
+                || old.kind != p.kind
+                || old.key != p.key
+                || old.source != p.source
+                || old.area.as_size() != p.area.as_size()
+                || p.area.right() > context.width
+                || p.area.bottom() > context.height
+            {
+                return None;
+            }
+            moved = true;
+        }
+        if !moved {
+            return Some(self.display.clone());
+        }
+        let mut output = Vec::with_capacity(self.display.len() + 4 * media.len());
+        for (placed, p) in self.placements.iter_mut().zip(media) {
+            position(&mut output, context, p);
+            let start = output.len();
+            output.extend_from_slice(&self.display[placed.command.clone()]);
+            placed.command = start..output.len();
+            placed.image.area = p.area;
+        }
+        self.display.clone_from(&output);
+        Some(output)
+    }
+
+    // Keep removals before text scrolling separate from replacements that
+    // must wait until the incoming image has been displayed.
     pub(super) fn frame(
         &mut self,
         directory: &Path,
         media: &mut Vec<Placement>,
         context: Context,
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, Vec<u8>) {
+        // A client can remain attached across a membership change. Retire
+        // its old image IDs after the replacement is available.
+        let mut stale = Vec::new();
         if self.client != context.client {
-            self.assets.clear();
-            self.placements.clear();
-            self.bytes = 0;
+            self.discard(&mut stale);
             self.client = context.client;
         }
         SHOWING.store(!media.is_empty(), Ordering::Relaxed);
+        let same_context = self.context == Some(context);
         if context.visible
-            && self.context == Some(context)
-            && self.placements.len() == media.len()
-            && self
-                .placements
-                .iter()
-                .zip(media.iter())
-                .all(|(old, p)| old.as_ref().is_some_and(|(_, prev)| prev == p))
+            && same_context
+            && let Some(packet) = self.scroll(context, media)
         {
-            return self.display.clone();
+            return (Vec::new(), packet);
         }
         self.context = Some(context);
         self.display.clear();
@@ -453,38 +517,138 @@ impl Cache {
             next.reserve(media.len());
             self.display.reserve(media.len() * 96);
             media.retain(|p| {
-                let id = self.place(directory, p, context, next.len() as u32 + 1, &mut output);
-                next.push(id.map(|id| (id, p.clone())));
-                id.is_some()
+                let Some(placed) = self.place(directory, p, context, next.len(), &mut output)
+                else {
+                    return false;
+                };
+                next.push(placed);
+                true
             });
             output.extend_from_slice(&self.display);
         }
-        // A slow upload must leave the old viewport visible until replacement.
-        for (i, old) in self.placements.iter().enumerate() {
-            if let Some((id, _)) = old
-                && !matches!(next.get(i), Some(Some((new, _))) if new == id)
+        let mut retired = Vec::new();
+        let mut replacements = None;
+        for Placed { id, slot, image: old, .. } in &self.placements {
+            // Eviction already sent a delete for the entire asset.
+            let Some(asset) = self.assets.get(&old.key).filter(|asset| asset.id == *id) else {
+                continue;
+            };
+            if context.visible
+                && asset.age == self.age
+                && let Some(&index) = asset.slots.get(*slot as usize - 1)
             {
-                delete(&mut output, *id, Some(i as u32 + 1), false);
+                if !same_context || !old.can_replace(&media[index]) {
+                    delete(&mut retired, *id, Some(*slot), false);
+                }
+                continue;
             }
+            // Build the area index only when a slot disappears. A selection
+            // or PDF page change can replace the image at the same position.
+            let replaced = same_context
+                && context.visible
+                && replacements
+                    .get_or_insert_with(|| {
+                        media.iter().map(|p| (p.area, p)).collect::<HashMap<_, _>>()
+                    })
+                    .get(&old.area)
+                    .is_some_and(|new| old.can_replace(new));
+            let target = if replaced || !context.visible { &mut output } else { &mut retired };
+            delete(target, *id, Some(*slot), false);
         }
+        output.extend_from_slice(&stale);
         self.placements = next;
-        output
+        (retired, output)
     }
 
-    pub(super) fn cleanup(&mut self, writer: &mut impl Write) -> std::io::Result<()> {
+    pub(super) fn discard(&mut self, output: &mut Vec<u8>) {
         SHOWING.store(false, Ordering::Relaxed);
-        let mut output = Vec::new();
         for asset in self.assets.values() {
-            delete(&mut output, asset.id, None, true);
-        }
-        if self.client != 0 {
-            sync(&mut output, false)?;
+            delete(output, asset.id, None, true);
         }
         self.assets.clear();
         self.placements.clear();
         self.display.clear();
         self.context = None;
         self.bytes = 0;
+        self.client = 0;
+    }
+
+    pub(super) fn cleanup(&mut self, writer: &mut impl Write) -> std::io::Result<()> {
+        SHOWING.store(false, Ordering::Relaxed);
+        let mut output = Vec::new();
+        if self.client != 0 {
+            self.discard(&mut output);
+            sync(&mut output, false)?;
+        }
         writer.write_all(&output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn shared_window_requires_matching_origins_and_stable_client_identity() {
+        let pane =
+            ["2", "0", "1", "0", "0", "1", "172", "37", "172", "38", "on", "bottom", "1", "all"];
+        let a = "WezTerm 2024|172|39|/dev/pts/1|12|attached,focused|22|48";
+        let b = "WezTerm 2026|190|45|/dev/pts/2|13|attached|20|44";
+        let parse = |clients: [&str; 2]| Context::parse(&pane, clients.into_iter());
+        let (ctx, focused, cell) = parse([a, b]).unwrap();
+        assert!(ctx.visible && focused);
+        assert_eq!((ctx.y, ctx.clients, cell), (1, 2, [22, 48]));
+        assert_eq!(parse([b, &a.replace(",focused", "")]), Some((ctx, false, cell)));
+        assert_ne!(parse([a, &b.replace("|13|", "|14|")]).unwrap().0.client, ctx.client);
+        assert!(Context::parse(&pane, [a].into_iter()).is_none());
+        assert!(parse([a, &b.replace("190", "171")]).is_none());
+        assert!(parse([a, &b.replace("WezTerm", "Other")]).is_none());
+    }
+
+    #[test]
+    fn scroll_reuses_commands_across_digit_boundaries_and_preserves_duplicate_slots() {
+        let context = Context {
+            client: 1,
+            clients: 2,
+            x: 0,
+            y: 1,
+            width: 172,
+            height: 37,
+            visible: true,
+        };
+        let mut cache = Cache::default();
+        let tile = |key: &str, x, y| Placement {
+            key: key.into(),
+            area: Rect::new(x, y, 4, 1),
+            source: Source::Pixels([0, 0, 88, 48]),
+            kind: PlacementKind::Draft(key.as_bytes().into()),
+        };
+        let mut media = vec![tile("a", 2, 7), tile("b", 110, 8), tile("a", 2, 16)];
+        let dir = Path::new(".");
+        // Seed the in-memory assets without a filesystem or terminal.
+        cache.frame(dir, &mut media, context);
+        for p in &mut media {
+            p.kind = PlacementKind::Transcript;
+        }
+        let (_, original) = cache.frame(dir, &mut media, context);
+        media[0].area.y = 9;
+        let moved = cache.scroll(context, &media).unwrap();
+        assert_eq!(
+            String::from_utf8(moved).unwrap(),
+            String::from_utf8(original.clone()).unwrap().replacen("[9;3H", "[11;3H", 1)
+        );
+        media[0].area.y = 7;
+        assert_eq!(cache.scroll(context, &media), Some(original));
+        media.swap(0, 1);
+        let (retired, packet) = cache.frame(dir, &mut media, context);
+        assert!(retired.is_empty());
+        assert_eq!(String::from_utf8(packet).unwrap().matches("_Ga=p,").count(), 3);
+        media.pop();
+        let (retired, packet) = cache.frame(dir, &mut media, context);
+        assert!(String::from_utf8(retired).unwrap().contains(",p=2,"));
+        assert!(!String::from_utf8(packet).unwrap().contains("_Ga=d,"));
+        media[0].source = Source::Pixels([1, 0, 87, 48]);
+        assert!(cache.scroll(context, &media).is_none());
     }
 }

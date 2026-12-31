@@ -236,26 +236,48 @@ fn tmux_geometry() -> Option<(Geometry, bool)> {
     if !pane.starts_with('%') || pane.len() < 2 || !pane[1..].bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    // Keep these groups in sync with Context::parse.
-    const FORMAT: &str = concat!(
+    const PANE: &str = concat!(
         "#{client_cell_width}|#{client_cell_height}|#{sixel_support}|#{client_termfeatures}|",
         "#{client_termtype}|#{session_attached}|#{window_linked}|#{window_active}|#{pane_in_mode}|",
         "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|",
-        "#{window_width}|#{window_height}|#{client_width}|#{client_height}|",
-        "#{status}|#{status-position}|#{client_tty}|#{client_pid}|",
-        "#{pane_active}|#{client_flags}|#{allow-passthrough}",
+        "#{window_width}|#{window_height}|#{status}|#{status-position}|#{pane_active}|#{allow-passthrough}",
     );
-    let text = tmux_output(&["display-message", "-p", "-t", &pane, FORMAT])?;
-    let [width, height, support, features, client @ ..] =
-        text.trim().split('|').collect_array::<24>()?;
-    let cell = [width.parse().ok()?, height.parse().ok()?];
+    const CLIENT: &str = concat!(
+        "#{client_termtype}|#{client_width}|#{client_height}|#{client_tty}|#{client_pid}|",
+        "#{client_flags}|#{client_cell_width}|#{client_cell_height}",
+    );
+    let text = tmux_output(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        PANE,
+        ";",
+        "list-clients",
+        "-t",
+        &pane,
+        "-F",
+        CLIENT,
+    ])?;
+    parse_geometry(&text)
+}
+
+fn parse_geometry(text: &str) -> Option<(Geometry, bool)> {
+    let mut lines = text.lines();
+    let [width, height, support, features, term, pane @ ..] =
+        lines.next()?.split('|').collect_array::<19>()?;
     let native = support == "1" && features.split(',').any(|f| f == "sixel");
-    let (kitty, client_focused) = kitty::Context::parse(&client)
-        .map_or((None, false), |(context, focused)| (Some(context), focused));
+    let (kitty, client_focused, cell) = match kitty::Context::parse(&pane, lines) {
+        Some((context, focused, size)) => (Some(context), focused, Some(size)),
+        None => {
+            let size = [width.parse().ok()?, height.parse().ok()?];
+            (None, false, (native && inline_raster::valid_cell(size)).then_some(size))
+        }
+    };
     let geometry = Geometry {
-        cell: ((native || kitty.is_some()) && inline_raster::valid_cell(cell)).then_some(cell),
+        cell,
         tmux: true,
-        awaiting_identity: client[0].is_empty() && client[1] == "1",
+        awaiting_identity: term.is_empty() && pane[0] == "1",
         kitty,
     };
     Some((geometry, client_focused))

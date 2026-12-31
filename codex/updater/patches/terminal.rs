@@ -179,7 +179,12 @@ pub(super) fn terminal(p: &mut Patch) -> Result<()> {
         let repaint = geometry != self.inline_geometry
             || media != self.inline_media
             || crate::inline_media::rows_changed(self.previous_buffer(), self.current_buffer(), &media);
-        let paint = crate::inline_media::prepare_paint(&mut media, geometry, repaint);
+        let paint = crate::inline_media::prepare_paint(&mut media, geometry, repaint, |p| {
+            geometry == self.inline_geometry && self.inline_media.contains(p)
+                && !crate::inline_media::rows_changed(
+                    self.previous_buffer(), self.current_buffer(), std::slice::from_ref(p),
+                )
+        });
         if repaint {
             crate::inline_media::dirty_exposed(&mut self.buffers[1 - self.current], &self.inline_media, &media);
         }
